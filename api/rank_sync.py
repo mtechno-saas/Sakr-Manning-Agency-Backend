@@ -48,6 +48,8 @@ from __future__ import annotations
 
 import logging
 
+from django.db import IntegrityError, transaction
+
 logger = logging.getLogger(__name__)
 
 
@@ -133,6 +135,27 @@ def ensure_assignment(user, rank):
 
     try:
         return UserRank.objects.create(user=user, rank=rank)
+    except IntegrityError:
+        # Somebody else was given the same code in the same instant. Take
+        # the next free one instead of failing.
+        for _ in range(3):
+            code = safe_assigned_code(rank)
+            if not code:
+                return None
+            try:
+                # A savepoint, so that the failed attempt does not poison
+                # the surrounding transaction.
+                with transaction.atomic():
+                    return UserRank.objects.create(
+                        user=user, rank=rank, assigned_code=code,
+                    )
+            except IntegrityError:
+                continue
+        logger.exception(
+            "rank_sync: could not issue a free rank code for rank %s (user %s)",
+            getattr(rank, 'code', rank), getattr(user, 'id', None),
+        )
+        return None
     except Exception:
         # The model's own auto-numbering failed (for example a pre-existing
         # row whose assigned_code is not numeric). Retry with an explicit
@@ -158,25 +181,18 @@ def safe_assigned_code(rank):
     """A collision-free assigned code for a rank.
 
     Used only as a fallback when the model's own numbering fails. The
-    number is the highest one actually in use for the rank's prefix, so it
+    number is the highest one actually in use **for that rank** -- not
+    for every rank whose code starts with the same characters -- so it
     cannot collide with an existing code.
     """
     from api.models import UserRank
 
+    code = UserRank.next_assigned_code(rank)
+    if code:
+        return code
+
     prefix = str(getattr(rank, 'code', '') or 'RANK').split('.')[0]
-    highest = 0
-    rows = (
-        UserRank.objects
-        .filter(rank__code__startswith=prefix)
-        .exclude(assigned_code__isnull=True)
-        .exclude(assigned_code='')
-    )
-    for user_rank in rows:
-        try:
-            highest = max(highest, int(str(user_rank.assigned_code).split('.')[-1]))
-        except (TypeError, ValueError):
-            continue
-    return f"{prefix}.{highest + 1:03d}"
+    return f"{prefix}.001"
 
 
 def rank_for_user_position(user, position_name):
@@ -265,4 +281,159 @@ def _entry(assigned_code, rank_code, rank_name):
         'assigned_code': assigned_code,
         'rank_code': rank_code,
         'rank_name': rank_name,
+    }
+
+
+# ── the repair ────────────────────────────────────────────────────────────
+
+def plan_code_repairs(prefix, rows, dense=False):
+    """Work out the new code of every assignment of one position.
+
+    ``rows`` is a list of ``(pk, assigned_code)`` pairs in the order the
+    assignments were created.  The result is a list of
+    ``(pk, old_code, new_code)`` for the rows whose code has to change.
+
+    Two policies:
+
+    ``dense=False`` (the default)
+        The **smallest** change: a code that exactly one person holds is
+        left alone, and only the rows that shared a code are given a new
+        one, continuing after the highest number already in use.
+
+    ``dense=True``
+        The position is renumbered from 1 in the order the assignments
+        were created, so its codes read ``DR-2.001``, ``DR-2.002`` ...
+        with no gaps.  This rewrites codes that are already in use.
+    """
+    import collections
+
+    holders = collections.OrderedDict()
+    for pk, code in rows:
+        holders.setdefault(code or '', []).append((pk, code))
+
+    duplicates = sum(len(group) - 1 for code, group in holders.items() if code)
+
+    if dense:
+        plan = []
+        for number, (pk, code) in enumerate(rows, start=1):
+            plan.append((pk, code or '', f"{prefix}.{number:03d}"))
+        return plan, duplicates
+
+    used = set(code for code in holders if code)
+    highest = 0
+    for code in used:
+        number = _code_number(code)
+        if number is not None:
+            highest = max(highest, number)
+
+    plan = []
+    for code, group in holders.items():
+        for index, (pk, old) in enumerate(group):
+            if code and index == 0:
+                # the first holder of the code keeps it
+                continue
+            highest += 1
+            while True:
+                candidate = f"{prefix}.{highest:03d}"
+                if candidate not in used:
+                    break
+                highest += 1
+            used.add(candidate)
+            plan.append((pk, old or '', candidate))
+    return plan, duplicates
+
+
+def _code_number(assigned_code):
+    """The number part of an assigned code, or ``None``."""
+    try:
+        return int(str(assigned_code).split(".")[-1])
+    except (TypeError, ValueError):
+        return None
+
+
+def repair_duplicate_rank_codes(dry_run=True, dense=False, only_rank_code=None):
+    """Give every rank assignment a code of its own.
+
+    The historical numbering handed the same code to several people (37
+    seafarers held ``DR-2.002``).  This walks the assignments position by
+    position and gives every row a code that nobody else holds.
+
+    See :func:`plan_code_repairs` for the two policies.
+
+    ``only_rank_code`` limits the work to one position (e.g. ``DR-2.000``).
+
+    Returns a report::
+
+        {
+            "ranks_scanned": int,
+            "rows_changed": int,
+            "changes": [{"user_rank_id", "user_id", "name", "rank_code",
+                         "rank_name", "old_code", "new_code"}, ...],
+            "by_rank": [{"rank_code", "rank_name", "total", "duplicates",
+                         "renumbered"}, ...],
+        }
+    """
+    from api.models import Rank, UserRank
+
+    changes = []
+    by_rank = []
+
+    ranks = Rank.objects.filter(userrank__isnull=False).distinct().order_by('code')
+    if only_rank_code:
+        wanted = str(only_rank_code).strip().upper()
+        ranks = ranks.filter(code__iexact=wanted)
+
+    for rank in ranks:
+        rows = list(UserRank.objects.filter(rank=rank).order_by('id'))
+        if not rows:
+            continue
+
+        prefix = UserRank.code_prefix(rank)
+        plan, duplicates = plan_code_repairs(
+            prefix,
+            [(row.id, row.assigned_code) for row in rows],
+            dense=dense,
+        )
+        by_pk = {row.id: row for row in rows}
+
+        renumbered = 0
+        for pk, old, new in plan:
+            row = by_pk[pk]
+            if row.assigned_code == new:
+                continue
+            renumbered += 1
+            changes.append({
+                'user_rank_id': row.id,
+                'user_id': row.user_id,
+                'name': (row.user.full_name if row.user_id else '') or '',
+                'rank_code': rank.code,
+                'rank_name': rank.name,
+                'old_code': old,
+                'new_code': new,
+            })
+
+        if not dry_run and renumbered:
+            if dense:
+                # Two phases, so that no row ever holds a code that another
+                # row of the same position still holds.
+                for pk, _old, _new in plan:
+                    UserRank.objects.filter(pk=pk).update(
+                        assigned_code=f"{prefix}.T{pk:06d}"
+                    )
+            for pk, _old, new in plan:
+                UserRank.objects.filter(pk=pk).update(assigned_code=new)
+
+        by_rank.append({
+            'rank_code': rank.code,
+            'rank_name': rank.name,
+            'total': len(rows),
+            'duplicates': duplicates,
+            'renumbered': renumbered,
+        })
+
+    return {
+        'ranks_scanned': len(by_rank),
+        'rows_changed': len(changes),
+        'changes': changes,
+        'by_rank': by_rank,
     }

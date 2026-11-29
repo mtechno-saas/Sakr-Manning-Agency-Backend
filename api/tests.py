@@ -12412,3 +12412,214 @@ class DashboardSeafarerStatsTests(APITestCase):
         self.assertEqual(body["total_seafarers"], 3)
         # The 40-day-old seafarer is outside the 30-day window.
         self.assertEqual(body["recent_seafarers_30d"], 2)
+
+
+class RankCodeNumberingTests(TestCase):
+    """Every person for a position gets a rank code of their own.
+
+    The production bug: the code was issued from the highest number found
+    with a raw ``startswith`` lookup on the rank code's prefix.  The
+    prefix of ``DR-2.000`` (ABLE SEAFARER DECK) is ``DR-2``, which is
+    also the beginning of ``DR-20.000`` ... ``DR-29.000``, so the lookup
+    mixed two positions together and handed the same code out again and
+    again -- 37 seafarers ended up with ``DR-2.002``.
+    """
+
+    def setUp(self):
+        self.able = Rank.objects.create(code="DR-2.000", name="ABLE SEAFARER DECK")
+        self.abo = Rank.objects.create(code="DR-28.000", name="ASST BOSUN")
+        self.master = Rank.objects.create(code="DO-1.000", name="Master")
+        self.officer = Rank.objects.create(code="DO-10.000", name="OFFICER")
+
+    def _user(self, email):
+        return _make_user(email, "Sea", "Farer", role="Employee")
+
+    # ── the numbering ───────────────────────────────────────────────────
+
+    def test_a_position_keeps_its_own_counter_when_another_shares_its_prefix(self):
+        # DR-28.000 exists, so the old lookup took the highest number of
+        # the whole "DR-2*" pool -- which included DR-28 -- and gave it
+        # to the next ABLE SEAFARER DECK.
+        other = UserRank.objects.create(
+            user=self._user("other@example.com"), rank=self.abo,
+        )
+        codes = [
+            UserRank.objects.create(
+                user=self._user(f"able{i}@example.com"), rank=self.able,
+            ).assigned_code
+            for i in range(5)
+        ]
+
+        self.assertEqual(
+            codes,
+            ["DR-2.001", "DR-2.002", "DR-2.003", "DR-2.004", "DR-2.005"],
+        )
+        self.assertEqual(other.assigned_code, "DR-28.001")
+
+    def test_the_master_position_is_not_numbered_with_the_officer_position(self):
+        officer = UserRank.objects.create(
+            user=self._user("officer@example.com"), rank=self.officer,
+        )
+        codes = [
+            UserRank.objects.create(
+                user=self._user(f"master{i}@example.com"), rank=self.master,
+            ).assigned_code
+            for i in range(3)
+        ]
+
+        self.assertEqual(codes, ["DO-1.001", "DO-1.002", "DO-1.003"])
+        self.assertEqual(officer.assigned_code, "DO-10.001")
+
+    def test_the_numbering_compares_the_numbers_not_the_text(self):
+        first = UserRank.objects.create(
+            user=self._user("a@example.com"), rank=self.able,
+        )
+        second = UserRank.objects.create(
+            user=self._user("b@example.com"), rank=self.able,
+        )
+        UserRank.objects.filter(pk=first.pk).update(assigned_code="DR-2.999")
+        UserRank.objects.filter(pk=second.pk).update(assigned_code="DR-2.1000")
+
+        third = UserRank.objects.create(
+            user=self._user("c@example.com"), rank=self.able,
+        )
+
+        # "DR-2.999" is the bigger *text*, "DR-2.1000" the bigger number.
+        self.assertEqual(third.assigned_code, "DR-2.1001")
+
+    def test_the_same_code_cannot_be_saved_twice_for_one_position(self):
+        from django.db import IntegrityError, transaction
+
+        first = UserRank.objects.create(
+            user=self._user("a@example.com"), rank=self.able,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                UserRank.objects.create(
+                    user=self._user("b@example.com"),
+                    rank=self.able,
+                    assigned_code=first.assigned_code,
+                )
+
+    def test_a_code_that_is_already_taken_is_not_given_to_another_person(self):
+        from api.models import CVSubmission
+
+        admin = _make_admin("admin@example.com")
+        self.client = APIClient()
+        self.client.force_authenticate(user=admin)
+
+        holder = self._user("holder@example.com")
+        UserRank.objects.create(user=holder, rank=self.able)   # DR-2.001
+
+        applicant = self._user("applicant@example.com")
+        cv = CVSubmission.objects.create(
+            user=applicant, position=self.able, status="Pending",
+        )
+
+        # The dashboard sends back the codes it read.  If it sends a code
+        # that somebody else already holds, it must not be written.
+        resp = self.client.patch(
+            f"/api/cv-submissions/{cv.id}/",
+            {
+                "coded_rank_input": [
+                    {
+                        "rank_code": "DR-2.000",
+                        "rank_name": "ABLE SEAFARER DECK",
+                        "assigned_code": "DR-2.001",
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+
+        codes = list(
+            UserRank.objects.filter(user=applicant)
+            .values_list("assigned_code", flat=True)
+        )
+        self.assertEqual(codes, ["DR-2.002"])
+        self.assertEqual(
+            UserRank.objects.get(user=holder).assigned_code, "DR-2.001",
+        )
+
+    # ── the repair ──────────────────────────────────────────────────────
+
+    def test_the_repair_gives_every_row_its_own_code(self):
+        from api.rank_sync import plan_code_repairs
+
+        plan, duplicates = plan_code_repairs(
+            "DR-2",
+            [(1, "DR-2.002"), (2, "DR-2.002"), (3, "DR-2.002")],
+        )
+
+        self.assertEqual(duplicates, 2)
+        # the first holder keeps the code, the others get fresh ones
+        self.assertEqual(
+            [(pk, new) for pk, _old, new in plan],
+            [(2, "DR-2.003"), (3, "DR-2.004")],
+        )
+
+    def test_the_repair_leaves_the_codes_that_are_already_unique_alone(self):
+        from api.rank_sync import plan_code_repairs
+
+        plan, duplicates = plan_code_repairs(
+            "DR-2",
+            [(1, "DR-2.001"), (2, "DR-2.002"), (3, "DR-2.010")],
+        )
+
+        self.assertEqual(plan, [])
+        self.assertEqual(duplicates, 0)
+
+    def test_the_dense_repair_numbers_the_position_from_one(self):
+        from api.rank_sync import plan_code_repairs
+
+        plan, _duplicates = plan_code_repairs(
+            "DR-2",
+            [(1, "DR-2.005"), (2, "DR-2.002"), (3, "DR-2.009")],
+            dense=True,
+        )
+
+        self.assertEqual(
+            [(pk, new) for pk, _old, new in plan],
+            [(1, "DR-2.001"), (2, "DR-2.002"), (3, "DR-2.003")],
+        )
+
+    def test_the_repair_command_renumbers_the_rows(self):
+        from django.core.management import call_command
+        from io import StringIO
+
+        rows = [
+            UserRank.objects.create(
+                user=self._user(f"c{i}@example.com"), rank=self.able,
+            )
+            for i in range(3)
+        ]
+        UserRank.objects.filter(pk=rows[0].pk).update(assigned_code="DR-2.005")
+        UserRank.objects.filter(pk=rows[1].pk).update(assigned_code="DR-2.010")
+        UserRank.objects.filter(pk=rows[2].pk).update(assigned_code="DR-2.020")
+
+        out = StringIO()
+        call_command("repair_duplicate_rank_codes", "--dense", "--apply", stdout=out)
+
+        codes = sorted(
+            UserRank.objects.filter(rank=self.able)
+            .values_list("assigned_code", flat=True)
+        )
+        self.assertEqual(codes, ["DR-2.001", "DR-2.002", "DR-2.003"])
+
+    def test_the_repair_command_does_nothing_without_apply(self):
+        from django.core.management import call_command
+        from io import StringIO
+
+        row = UserRank.objects.create(
+            user=self._user("a@example.com"), rank=self.able,
+        )
+        UserRank.objects.filter(pk=row.pk).update(assigned_code="DR-2.009")
+
+        out = StringIO()
+        call_command("repair_duplicate_rank_codes", stdout=out)
+
+        self.assertIn("Dry run", out.getvalue())
+        self.assertEqual(
+            UserRank.objects.get(pk=row.pk).assigned_code, "DR-2.009",
+        )

@@ -905,12 +905,20 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
                 from api.models import Rank
                 rank_code = entry.get('rank_code') or entry.get('assigned_code', '').split('.')[0]
                 rank_name = entry.get('rank_name', '')
-                assigned_code = entry.get('assigned_code', '')
+                assigned_code = entry.get('assigned_code', '') or ''
                 # Try to find existing rank, else create
                 rank, _ = Rank.objects.get_or_create(
                     code=rank_code,
                     defaults={'name': rank_name}
                 )
+                # A code identifies ONE person. When the code the client
+                # sends is already held by somebody else it is ignored and
+                # the model issues a fresh, unique one -- otherwise the
+                # same code would end up on two rows.
+                if assigned_code and UserRank.objects.filter(
+                    assigned_code=assigned_code
+                ).exists():
+                    assigned_code = ''
                 UserRank.objects.create(
                     user=instance.user,
                     rank=rank,
@@ -928,6 +936,12 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
                 ur_id = entry.get('user_rank_id')
                 new_code = entry.get('assigned_code')
                 if ur_id is not None and new_code is not None:
+                    # Only apply a code nobody else holds.
+                    taken = UserRank.objects.filter(
+                        assigned_code=new_code
+                    ).exclude(id=ur_id).exists()
+                    if taken:
+                        continue
                     UserRank.objects.filter(
                         id=ur_id,
                         user=instance.user

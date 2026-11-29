@@ -374,25 +374,82 @@ class Rank(models.Model):
     
 
 class UserRank(models.Model):
+    """A rank assignment: one person holds one position, with its own code.
+
+    The assigned code is issued by the model itself: the position's prefix
+    plus a running number, e.g. ``DR-2.001`` for the first ABLE SEAFARER
+    DECK, ``DR-2.002`` for the next one, and so on.
+
+    The number is counted **per rank** -- not per raw prefix.  The prefix
+    of ``DR-2.000`` is ``DR-2``, and ``DR-2`` is also the start of
+    ``DR-20.000`` ... ``DR-29.000``, so a ``startswith`` lookup mixed two
+    different positions together, took the highest number of the wrong
+    position and handed the same code out again and again (37 people
+    ended up with ``DR-2.002``).
+    """
+
     user = models.ForeignKey("Users", on_delete=models.CASCADE, related_name="user_ranks")
     rank = models.ForeignKey("Rank", on_delete=models.CASCADE)
     assigned_code = models.CharField(max_length=20, blank=True, null=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["rank", "assigned_code"],
+                name="unique_assigned_code_per_rank",
+            ),
+        ]
+
+    # ── the code ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def code_prefix(rank):
+        """The prefix of the codes issued for a rank: 'DO-1' for 'DO-1.000'."""
+        code = str(getattr(rank, "code", "") or "RANK")
+        return code.split(".")[0]
+
+    @staticmethod
+    def code_number(assigned_code):
+        """The number part of an assigned code, or ``None`` if it has none."""
+        try:
+            return int(str(assigned_code).split(".")[-1])
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def next_assigned_code(cls, rank):
+        """The next free code for a rank.
+
+        The number comes from the codes already issued **for this exact
+        rank**, compared as numbers (not as strings), and the result is
+        checked against the codes in use so it can never be a duplicate.
+        """
+        if rank is None or getattr(rank, "id", None) is None:
+            return None
+
+        prefix = cls.code_prefix(rank)
+        highest = 0
+        rows = (
+            cls.objects
+            .filter(rank_id=rank.id)
+            .exclude(assigned_code__isnull=True)
+            .exclude(assigned_code="")
+        )
+        for row in rows:
+            number = cls.code_number(row.assigned_code)
+            if number is not None:
+                highest = max(highest, number)
+
+        number = highest
+        while True:
+            number += 1
+            candidate = f"{prefix}.{number:03d}"
+            if not cls.objects.filter(rank_id=rank.id, assigned_code=candidate).exists():
+                return candidate
+
     def save(self, *args, **kwargs):
         if not self.assigned_code:
-            prefix = self.rank.code.split(".")[0]
-            last_ur = (
-                UserRank.objects
-                .filter(rank__code__startswith=prefix)
-                .order_by("-assigned_code")
-                .first()
-            )
-            if last_ur:
-                last_num = int(last_ur.assigned_code.split(".")[-1])
-                next_code = f"{prefix}.{last_num+1:03d}"
-            else:
-                next_code = f"{prefix}.001"
-            self.assigned_code = next_code
+            self.assigned_code = self.next_assigned_code(self.rank)
         super().save(*args, **kwargs)
 
     def __str__(self):
