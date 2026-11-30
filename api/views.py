@@ -66,6 +66,7 @@ from .permissions import (
 )
 from .roles import canonical_role
 from .capabilities import catalog, granted, sort_permissions, validate_permissions, PERMISSION_RESOURCES
+from .pagination import PageSizePagination
 
 from rest_framework import viewsets, permissions
 from django.core.cache import cache
@@ -886,6 +887,19 @@ class LanguageProficiencyViewSet(viewsets.ModelViewSet):
             serializer.save()
         else:
             serializer.save(user=self.request.user)
+def _profile_image_url(request, user):
+    """The absolute URL of a user's profile image, or ``None``."""
+    if not getattr(user, 'profile_image', None):
+        return None
+    try:
+        url = user.profile_image.url
+    except ValueError:
+        return None
+    if request is not None:
+        return request.build_absolute_uri(url)
+    return url
+
+
 def _requested_permissions(request):
     """The permission list a request is asking for.
 
@@ -938,6 +952,7 @@ class UserViewSet(viewsets.ModelViewSet):
     serializer_class = UsersSerializer
     permission_classes = [IsAuthenticated, UserPermission]
     filterset_class = UsersFilter
+    pagination_class = PageSizePagination
 
     def get_queryset(self):
         user = self.request.user
@@ -956,9 +971,51 @@ class UserViewSet(viewsets.ModelViewSet):
         # Minting a staff account and handing out permissions are the two
         # most privileged writes this API has, so neither is delegated to
         # an HR Manager: only an Admin may do either.
-        if self.action in ('create_staff', 'set_permissions', 'permission_catalog'):
+        if self.action in ('create_staff', 'set_permissions', 'permission_catalog',
+                           'staff_list'):
             return [IsAuthenticated(), IsAdminRole()]
         return super().get_permissions()
+
+    @action(detail=False, methods=['get'], url_path='staff')
+    def staff_list(self, request):
+        """Every staff account, for the Permissions Control panel.
+
+        GET /api/users/users/staff/
+
+        The panel used to read the staff accounts out of the paginated
+        users list, which only holds the first page (50 accounts) -- the
+        staff accounts sit on pages 2 and 3, so the panel showed
+        "Staff Members (0)".  This endpoint always returns all of them,
+        whatever the page size.
+
+        Admin only -- the same rule as handing out the grants themselves.
+        """
+        staff = (
+            Users.objects
+            .filter(role__in=STAFF_ROLES)
+            .order_by('id')
+        )
+
+        results = []
+        for account in staff:
+            permissions = list(account.granted_permissions or [])
+            results.append({
+                'id': account.id,
+                'email': account.email,
+                'first_name': account.first_name,
+                'middle_name': account.middle_name,
+                'full_name': account.full_name,
+                'role': account.role,
+                'profile_image': _profile_image_url(request, account),
+                'is_active': account.is_active,
+                'granted_permissions': permissions,
+                'permission_count': len(permissions),
+            })
+
+        return Response({
+            'count': len(results),
+            'results': results,
+        })
 
     @action(detail=False, methods=['get'], url_path='permission-catalog')
     def permission_catalog(self, request):
@@ -2038,6 +2095,7 @@ class ContractViewSet(viewsets.ModelViewSet):
     queryset = Contract.objects.select_related('user', 'ship', 'company', 'rank').all()
     permission_classes = [IsAuthenticated, ContractPermission]
     filterset_class = ContractFilter
+    pagination_class = PageSizePagination
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -2278,6 +2336,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
     queryset = Company.objects.all()
     permission_classes = [IsAuthenticated, CompanyPermission]
     filterset_class = CompanyFilter
+    pagination_class = PageSizePagination
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -2303,6 +2362,7 @@ class InterviewViewSet(viewsets.ModelViewSet):
     queryset = Interview.objects.select_related('candidate', 'company', 'position').all()
     permission_classes = [IsAuthenticated, InterviewPermission]
     filterset_class = InterviewFilter
+    pagination_class = PageSizePagination
 
     def get_serializer_class(self):
         if self.action == 'calendar':
@@ -2379,6 +2439,7 @@ class FinanceRecordViewSet(viewsets.ModelViewSet):
     serializer_class = FinanceRecordSerializer
     permission_classes = [IsAuthenticated, FinancePermission]
     filterset_class = FinanceRecordFilter
+    pagination_class = PageSizePagination
 
     def get_queryset(self):
         user = self.request.user
@@ -2420,6 +2481,7 @@ class CVSubmissionViewSet(viewsets.ModelViewSet):
     queryset = CVSubmission.objects.select_related('user', 'position', 'company', 'ship', 'ship__ship_type', 'ship__flag').all()
     permission_classes = [IsAuthenticated, CVPermission]
     filterset_class = CVSubmissionFilter
+    pagination_class = PageSizePagination
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -2974,6 +3036,7 @@ class DocumentViewSet(viewsets.ModelViewSet):
     serializer_class = DocumentSerializer
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    pagination_class = PageSizePagination
 
     def get_permissions(self):
         if self.action == 'create':

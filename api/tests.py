@@ -12623,3 +12623,116 @@ class RankCodeNumberingTests(TestCase):
         self.assertEqual(
             UserRank.objects.get(pk=row.pk).assigned_code, "DR-2.009",
         )
+
+
+class StaffListEndpointTests(TestCase):
+    """The Permissions Control panel must find every staff account.
+
+    The panel used to read the staff accounts out of the paginated users
+    list, which only holds the first page (50 accounts). The staff sit on
+    pages 2 and 3, so the panel showed "Staff Members (0)".
+    """
+
+    STAFF_URL = "/api/users/users/staff/"
+    LIST_URL = "/api/users/users/"
+
+    def setUp(self):
+        self.admin = _make_admin("admin@example.com")
+        self.hr = _make_hr("hr@example.com")
+        self.recruiters = [
+            _make_user("rec1@example.com", "Rec", "One", role="Recruiter"),
+            _make_user("rec2@example.com", "Rec", "Two", role="Recruiter"),
+        ]
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.admin)
+
+    def test_the_endpoint_returns_every_staff_account(self):
+        # 60 seafarers first, so the staff land on page 2 and 3.
+        for i in range(60):
+            _make_user("sea%s@example.com" % i, "Sea", "Farer%s" % i,
+                       role="Employee")
+
+        resp = self.client.get(self.STAFF_URL)
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        body = resp.json()
+
+        roles = sorted(row["role"] for row in body["results"])
+        self.assertEqual(
+            roles,
+            ["Admin", "HR Manager", "Recruiter", "Recruiter"],
+        )
+        self.assertEqual(body["count"], 4)
+
+    def test_the_staff_accounts_are_not_on_the_first_page_of_the_users_list(self):
+        # The bug: the panel looked here and found nobody.
+        for i in range(60):
+            _make_user("sea%s@example.com" % i, "Sea", "Farer%s" % i,
+                       role="Employee")
+
+        resp = self.client.get(self.LIST_URL)
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        first_page = {row["id"] for row in resp.json()["results"]}
+
+        staff_resp = self.client.get(self.STAFF_URL)
+        staff_ids = {row["id"] for row in staff_resp.json()["results"]}
+
+        self.assertTrue(staff_ids)
+        self.assertFalse(
+            staff_ids & first_page,
+            "the staff accounts must be off the first page for this test "
+            "to prove anything",
+        )
+
+    def test_the_rows_carry_what_the_panel_needs(self):
+        self.recruiters[0].granted_permissions = ["finance.view", "users.write"]
+        self.recruiters[0].save(update_fields=["granted_permissions"])
+
+        resp = self.client.get(self.STAFF_URL)
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        rows = {row["id"]: row for row in resp.json()["results"]}
+
+        row = rows[self.recruiters[0].id]
+        self.assertEqual(row["role"], "Recruiter")
+        self.assertEqual(row["email"], "rec1@example.com")
+        self.assertEqual(row["full_name"], "Rec One")
+        self.assertEqual(
+            sorted(row["granted_permissions"]), ["finance.view", "users.write"]
+        )
+        self.assertEqual(row["permission_count"], 2)
+        self.assertIn("is_active", row)
+        self.assertIn("profile_image", row)
+
+        # the account without grants
+        self.assertEqual(rows[self.recruiters[1].id]["granted_permissions"], [])
+
+    def test_an_hr_manager_cannot_read_the_staff_list(self):
+        self.client.force_authenticate(user=self.hr)
+        resp = self.client.get(self.STAFF_URL)
+        self.assertEqual(resp.status_code, 403, resp.content[:400])
+
+    def test_a_recruiter_cannot_read_the_staff_list(self):
+        self.client.force_authenticate(user=self.recruiters[0])
+        resp = self.client.get(self.STAFF_URL)
+        self.assertEqual(resp.status_code, 403, resp.content[:400])
+
+    def test_the_list_endpoint_honours_the_page_size(self):
+        # The dashboard asks for ?page_size=1000 and used to get 50 rows.
+        for i in range(60):
+            _make_user("sea%s@example.com" % i, "Sea", "Farer%s" % i,
+                       role="Employee")
+
+        resp = self.client.get(self.LIST_URL + "?page_size=100")
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        body = resp.json()
+        self.assertEqual(len(body["results"]), 64)
+        self.assertEqual(body["count"], 64)
+
+    def test_without_a_page_size_the_default_page_is_unchanged(self):
+        for i in range(60):
+            _make_user("sea%s@example.com" % i, "Sea", "Farer%s" % i,
+                       role="Employee")
+
+        resp = self.client.get(self.LIST_URL)
+        body = resp.json()
+        self.assertEqual(len(body["results"]), 50)
+        self.assertEqual(body["count"], 64)
