@@ -660,6 +660,24 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
         #
         # A blank value is dropped here, so the field keeps its current
         # value instead of being pointed at an arbitrary row.
+        #
+        # The Principal (company) is the one exception: on an UPDATE a
+        # blank IS the clear the admin asked for. The "Principal
+        # Placement" modal always sends the current Principal -- its name
+        # from the detail payload, its id from the list row -- unless the
+        # admin pressed "Clear selection", which sends "". The Select
+        # never blanks a value it cannot match (it falls back to the raw
+        # value), so a blank that arrives on an update can only mean
+        # "cleared".
+        #
+        # On a CREATE a blank still means "not chosen" -- there is
+        # nothing to clear -- and both paths end at None.
+        _principal_keys = [k for k in ('company', 'company_id') if k in data]
+        _principal_cleared = bool(_principal_keys) and all(
+            isinstance(data.get(k), str) and not data[k].strip()
+            for k in _principal_keys
+        )
+
         for _blankable in (
             'position', 'position_id',
             'company', 'company_id',
@@ -669,6 +687,12 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
             _value = data.get(_blankable)
             if isinstance(_value, str) and not _value.strip():
                 data.pop(_blankable, None)
+
+        if _principal_cleared and self.instance is not None:
+            # An explicit clear: the Principal is detached and nothing
+            # else on the submission changes. An explicit null still
+            # clears the same way.
+            data['company'] = None
 
         # ---- position (Rank) ----
         pos_val = data.get('position')

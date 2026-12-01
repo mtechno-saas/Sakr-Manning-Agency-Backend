@@ -12265,7 +12265,9 @@ class PositionRankSyncTests(APITestCase):
 # returned an arbitrary one. The CV submission was silently attached to the
 # first Principal in the list ("3 SEAS SHIPPING"), with no error anywhere.
 #
-# A blank value now means "not chosen": the field keeps its current value.
+# A blank value never reaches a name lookup. For the Principal it means
+# "cleared" on an update; for the Position and the Ship it means "not
+# chosen": the field keeps its current value.
 
 
 class BlankForeignKeyLookupTests(APITestCase):
@@ -12311,7 +12313,7 @@ class BlankForeignKeyLookupTests(APITestCase):
         row = self._cv_row(resp.json()["id"])
         self.assertIsNone(row.position_id)
 
-    def test_a_blank_principal_keeps_the_current_one_on_update(self):
+    def test_a_blank_principal_clears_it_on_update(self):
         from api.models import CVSubmission
 
         cv = CVSubmission.objects.create(
@@ -12324,8 +12326,9 @@ class BlankForeignKeyLookupTests(APITestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.content[:400])
         cv.refresh_from_db()
-        # The Principal is untouched, the position did change.
-        self.assertEqual(cv.company_id, self.other_company.id)
+        # The Principal is cleared (the admin pressed "Clear selection"),
+        # the position did change.
+        self.assertIsNone(cv.company_id)
         self.assertEqual(cv.position_id, self.baker.id)
 
     def test_a_blank_ship_is_not_filled_in(self):
@@ -12739,13 +12742,17 @@ class StaffListEndpointTests(TestCase):
 
 
 class ClearPrincipalTests(APITestCase):
-    """Clearing a Principal: an explicit null clears it, a blank does not.
+    """Clearing a Principal: a blank clears it, an explicit null clears it.
 
-    The dashboard's "Principal Placement" modal sends "" for every select
-    the admin did not touch -- and for the Principal the admin *cleared*.
-    The API cannot tell those two apart, so it reads a blank as "not
-    chosen" and keeps the current Principal.  Clearing therefore needs an
-    explicit ``null``.
+    The dashboard's "Principal Placement" modal sends the current
+    Principal on every save -- its name from the detail payload, its id
+    from the list row -- unless the admin pressed "Clear selection",
+    which sends "".  The Select never blanks a value it cannot match,
+    so a blank that arrives on an update IS the clear the admin asked
+    for, and the API honours it.
+
+    An explicit ``null`` clears it too (that is the REST contract, and
+    what any other client should send).
     """
 
     CV_URL = "/api/cv-submissions/"
@@ -12781,10 +12788,41 @@ class ClearPrincipalTests(APITestCase):
         cv.refresh_from_db()
         self.assertIsNone(cv.company_id)
 
-    def test_a_blank_principal_keeps_the_current_one(self):
+    def test_a_blank_principal_clears_it(self):
         cv = self._cv()
         resp = self.client.patch(
             f"{self.CV_URL}{cv.id}/", {"company": ""}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        cv.refresh_from_db()
+        self.assertIsNone(cv.company_id)
+
+    def test_a_blank_company_id_clears_it(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"company_id": ""}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        cv.refresh_from_db()
+        self.assertIsNone(cv.company_id)
+
+    def test_a_payload_without_a_principal_keeps_the_current_one(self):
+        # A PATCH that does not mention the Principal at all must leave it
+        # alone -- that is the "untouched" case.
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"notes": "called the principal"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        cv.refresh_from_db()
+        self.assertEqual(cv.company_id, self.principal.id)
+
+    def test_a_principal_sent_by_name_is_still_resolved(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"company": "Costa Shipping"},
+            format="json",
         )
         self.assertEqual(resp.status_code, 200, resp.content[:400])
         cv.refresh_from_db()
