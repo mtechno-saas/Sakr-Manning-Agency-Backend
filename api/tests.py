@@ -12736,3 +12736,112 @@ class StaffListEndpointTests(TestCase):
         body = resp.json()
         self.assertEqual(len(body["results"]), 50)
         self.assertEqual(body["count"], 64)
+
+
+class ClearPrincipalTests(APITestCase):
+    """Clearing a Principal: an explicit null clears it, a blank does not.
+
+    The dashboard's "Principal Placement" modal sends "" for every select
+    the admin did not touch -- and for the Principal the admin *cleared*.
+    The API cannot tell those two apart, so it reads a blank as "not
+    chosen" and keeps the current Principal.  Clearing therefore needs an
+    explicit ``null``.
+    """
+
+    CV_URL = "/api/cv-submissions/"
+
+    def setUp(self):
+        from companies.models import Company
+
+        self.admin = _make_admin("admin@example.com")
+        self.applicant = _make_user(
+            "clear@example.com", "Cl", "Ear", role="Employee",
+        )
+        self.reviewer = _make_user(
+            "reviewer@example.com", "Review", "Er", role="HR Manager",
+        )
+        self.master = Rank.objects.create(code="DO-1.000", name="Master")
+        self.principal = Company.objects.create(company_name="Costa Shipping")
+        self.client.force_authenticate(user=self.admin)
+
+    def _cv(self):
+        from api.models import CVSubmission
+        return CVSubmission.objects.create(
+            user=self.applicant, position=self.master, company=self.principal,
+        )
+
+    # ── the contract ────────────────────────────────────────────────────
+
+    def test_an_explicit_null_clears_the_principal(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"company": None}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        cv.refresh_from_db()
+        self.assertIsNone(cv.company_id)
+
+    def test_a_blank_principal_keeps_the_current_one(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"company": ""}, format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        cv.refresh_from_db()
+        self.assertEqual(cv.company_id, self.principal.id)
+
+    def test_clearing_the_principal_keeps_the_position_and_the_seafarer(self):
+        cv = self._cv()
+        self.client.patch(
+            f"{self.CV_URL}{cv.id}/", {"company": None}, format="json",
+        )
+        cv.refresh_from_db()
+        self.assertIsNone(cv.company_id)
+        self.assertEqual(cv.position_id, self.master.id)
+        self.assertEqual(cv.user_id, self.applicant.id)
+
+    # ── a blank name must never rename a row ────────────────────────────
+
+    def test_a_blank_company_name_does_not_rename_the_principal(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/",
+            {"company_name_input": "", "company": "Costa Shipping"},
+            format="json",
+        )
+        # The API either refuses the blank (400) or ignores it -- what must
+        # never happen is the Principal being renamed to "" (which would
+        # wipe the name of every application attached to it).
+        self.assertIn(resp.status_code, (200, 400), resp.content[:400])
+        self.principal.refresh_from_db()
+        self.assertEqual(self.principal.company_name, "Costa Shipping")
+
+    def test_a_blank_reviewer_name_does_not_wipe_the_reviewer(self):
+        cv = self._cv()
+        resp = self.client.patch(
+            f"{self.CV_URL}{cv.id}/",
+            {"reviewed_by": self.reviewer.email, "reviewed_by_name": ""},
+            format="json",
+        )
+        self.assertIn(resp.status_code, (200, 400), resp.content[:400])
+        self.reviewer.refresh_from_db()
+        self.assertEqual(self.reviewer.first_name, "Review")
+
+    # ── the list and the detail must expose the same keys ───────────────
+
+    def test_the_list_exposes_the_same_fk_ids_as_the_detail(self):
+        cv = self._cv()
+        listed = self.client.get(self.CV_URL)
+        self.assertEqual(listed.status_code, 200, listed.content[:400])
+        row = [
+            r for r in listed.json()["results"] if r["id"] == cv.id
+        ][0]
+        detail = self.client.get(f"{self.CV_URL}{cv.id}/").json()
+
+        for key in ("company_id", "position_id", "reviewed_by_id"):
+            self.assertIn(key, row)
+            self.assertIn(key, detail)
+            self.assertEqual(row[key], detail[key])
+
+        self.assertEqual(row["company_id"], self.principal.id)
+        self.assertEqual(row["position_id"], self.master.id)

@@ -350,6 +350,17 @@ class CVSubmissionListSerializer(serializers.ModelSerializer):
     reviewed_by_name = serializers.CharField(source='reviewed_by.first_name', read_only=True, default=None)
     reviewed_by_last_name = serializers.CharField(source='reviewed_by.last_name', read_only=True, default=None)
 
+    # The raw FK ids, under the same names the detail endpoint uses.
+    # The list keeps ``company`` / ``position`` as the FK id and adds the
+    # name next to it; the detail swaps them (name in ``company``, id in
+    # ``company_id``).  Exposing the ids here too means a client can read
+    # the same key whichever endpoint it used -- and the dashboard's
+    # selects can be filled with the id they need.
+    company_id = serializers.IntegerField(read_only=True)
+    position_id = serializers.IntegerField(read_only=True)
+    ship_id = serializers.IntegerField(read_only=True)
+    reviewed_by_id = serializers.IntegerField(read_only=True)
+
     # CV-level fields (not user-level) — so the list shows what THIS application set
     # rather than the user's profile defaults
     salary = serializers.DecimalField(source='expected_salary', max_digits=10, decimal_places=2, read_only=True, default=None)
@@ -369,15 +380,16 @@ class CVSubmissionListSerializer(serializers.ModelSerializer):
         model = CVSubmission
         fields = [
             'id', 'user', 'user_name',
-            'company', 'company_name',      # company FK id AND display name
-            'position', 'position_name',    # position FK id AND display name
+            'company', 'company_id', 'company_name',      # FK id, FK id, display name
+            'position', 'position_id', 'position_name',    # FK id, FK id, display name
+            'ship', 'ship_id',
             'experience_years', 'status', 'submitted_date',
             'generated_id', 'salary', 'available_date', 'profile_image', 'coded_rank',
             'rank_code', 'assigned_code',
             'job_position', 'job_position_details',
             # Fields previously missing in the list response (now exposed)
             'cover_letter',
-            'reviewed_by', 'reviewed_by_name', 'reviewed_by_last_name', 'reviewed_date',
+            'reviewed_by', 'reviewed_by_id', 'reviewed_by_name', 'reviewed_by_last_name', 'reviewed_date',
             'notes', 'rating',
             'created_at', 'updated_at',
         ]
@@ -865,12 +877,19 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
             user.save()
 
         # Propagate company name to the Company model
-        if company_name_input is not None and instance.company:
+        #
+        # A BLANK name is never written: the dashboard's forms send "" for
+        # every select the admin did not touch, and renaming a Principal to
+        # "" would wipe the name of EVERY application attached to it.
+        # An empty string means "not chosen" -- the Principal keeps its
+        # current value (or is cleared with an explicit null, see
+        # docs/clearing-a-principal.md).
+        if company_name_input and instance.company:
             instance.company.company_name = company_name_input
             instance.company.save()
 
-        # Propagate position name to the Rank model
-        if position_name_input is not None and instance.position:
+        # Propagate position name to the Rank model (same rule: no blanks)
+        if position_name_input and instance.position:
             instance.position.name = position_name_input
             instance.position.save()
 
@@ -892,7 +911,8 @@ class CVSubmissionSerializer(serializers.ModelSerializer):
                 raise ValidationError({'ship_name_input': f"Ship with name '{ship_name_input}' not found."})
 
         # Propagate reviewed_by_name to the reviewed_by User
-        if reviewed_by_name is not None and instance.reviewed_by:
+        # (a blank name must not wipe the reviewer's first name)
+        if reviewed_by_name and instance.reviewed_by:
             instance.reviewed_by.first_name = reviewed_by_name
             instance.reviewed_by.save()
 

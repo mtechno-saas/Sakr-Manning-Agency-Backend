@@ -1,0 +1,20 @@
+--- a/src/components/dashboard/Components/Modal/CVSubmissionFormModal.jsx
++++ b/src/components/dashboard/Components/Modal/CVSubmissionFormModal.jsx
+@@ -148,6 +148,15 @@
+     onClose,
+     successMessage: (isEdit) =>
+       isEdit ? "Submission updated successfully" : "Submission created successfully",
++    // An empty string means "not chosen" to the API: it keeps the current
++    // Principal (a blank value must never fall through to a "contains"
++    // lookup and attach an arbitrary Principal).  When the admin CLEARS
++    // the Principal, say so explicitly with a null -- that is what
++    // actually clears it.
++    transformBeforeSave: (data) => {
++      if (!data.company && submission?.company) {
++        data.company = null;
++      }
++      return data;
++    },
+   });
+
+   // Keyboard shortcuts
