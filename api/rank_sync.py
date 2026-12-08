@@ -437,3 +437,143 @@ def repair_duplicate_rank_codes(dry_run=True, dense=False, only_rank_code=None):
         'changes': changes,
         'by_rank': by_rank,
     }
+
+
+# ── the code repair of one position ───────────────────────────────────────
+
+def plan_prefix_rewrite(prefix, rows):
+    """Work out the new code of every assignment of one position.
+
+    ``rows`` is a list of ``(pk, assigned_code)`` pairs in the order the
+    assignments were created.  The result is a list of
+    ``(pk, old_code, new_code)``.
+
+    Every code gets the NEW prefix and keeps the number the person was
+    given -- that is the point of the repair: the position issued its
+    codes under a wrong prefix, and the codes it issued earlier keep that
+    prefix forever, because they are stored on the assignment.
+
+    Two rows that carry the same number (one issued under the old prefix,
+    one under another) would collide after the rewrite, so the first
+    holder keeps the number and the others continue after the highest
+    number in use.
+    """
+    import collections
+
+    groups = collections.OrderedDict()
+    highest = 0
+    for pk, code in rows:
+        number = _code_number(code) if code else None
+        groups.setdefault(number, []).append((pk, code))
+        if number is not None:
+            highest = max(highest, number)
+
+    plan = []
+    used = set()
+    for number, group in groups.items():
+        for index, (pk, old) in enumerate(group):
+            if number is not None and index == 0:
+                used.add(number)
+                plan.append((pk, old or '', f"{prefix}.{number:03d}"))
+                continue
+            while True:
+                highest += 1
+                if highest not in used:
+                    break
+            used.add(highest)
+            plan.append((pk, old or '', f"{prefix}.{highest:03d}"))
+    return plan
+
+
+def repair_rank_code(rank_name, new_code, dry_run=True):
+    """Give a position its canonical code and rewrite the codes it issued.
+
+    A position whose ``Rank`` row carries a code that is not the canonical
+    one hands out codes with the wrong prefix -- and the codes it issued
+    earlier keep that wrong prefix forever, because they are stored on the
+    assignment.
+
+    The position is found by name, its code is set to ``new_code``, and
+    every assignment of that position is rewritten with the new prefix,
+    keeping the number the person was given.
+
+    Nothing is written when another position already holds ``new_code``:
+    the codes of a position are unique, so the clash has to be resolved by
+    hand first.
+
+    Returns a report::
+
+        {
+            "rank_code": str, "rank_name": str, "old_code": str,
+            "new_code": str, "rows_changed": int, "clash": str or None,
+            "changes": [{"user_rank_id", "user_id", "name", "old_code",
+                         "new_code"}, ...],
+        }
+    """
+    from api.models import Rank, UserRank
+
+    name = str(rank_name).strip()
+    new_code = str(new_code).strip()
+    prefix = new_code.split('.')[0]
+
+    rank = Rank.objects.filter(name__iexact=name).first()
+    if rank is None:
+        return {
+            'rank_code': None, 'rank_name': name, 'old_code': None,
+            'new_code': new_code, 'rows_changed': 0, 'clash': None,
+            'changes': [],
+        }
+
+    old_code = rank.code
+
+    clash = Rank.objects.filter(code=new_code).exclude(pk=rank.pk).first()
+    if clash is not None:
+        return {
+            'rank_code': old_code, 'rank_name': rank.name,
+            'old_code': old_code, 'new_code': new_code, 'rows_changed': 0,
+            'clash': f"{new_code} is already held by {clash.name!r}",
+            'changes': [],
+        }
+
+    rows = list(UserRank.objects.filter(rank=rank).order_by('id'))
+    plan = plan_prefix_rewrite(
+        prefix, [(row.id, row.assigned_code) for row in rows],
+    )
+
+    by_pk = {row.id: row for row in rows}
+    changes = []
+    for pk, old, new in plan:
+        row = by_pk[pk]
+        if row.assigned_code == new:
+            continue
+        changes.append({
+            'user_rank_id': row.id,
+            'user_id': row.user_id,
+            'name': (row.user.full_name if row.user_id else '') or '',
+            'old_code': old,
+            'new_code': new,
+        })
+
+    if not dry_run and changes:
+        # Two phases, so that no row ever holds a code that another row of
+        # the same position still holds (the unique constraint).
+        for pk, _old, _new in plan:
+            UserRank.objects.filter(pk=pk).update(
+                assigned_code=f"{prefix}.T{pk:06d}"
+            )
+        for pk, _old, new in plan:
+            UserRank.objects.filter(pk=pk).update(assigned_code=new)
+
+    if not dry_run and old_code != new_code:
+        Rank.objects.filter(pk=rank.pk).update(code=new_code)
+        rank.code = new_code
+
+    return {
+        'rank_code': new_code,
+        'rank_name': rank.name,
+        'old_code': old_code,
+        'new_code': new_code,
+        'rows_changed': len(changes),
+        'clash': None,
+        'changes': changes,
+    }

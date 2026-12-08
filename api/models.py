@@ -290,7 +290,7 @@ RANKS = [
     ('ER-2.000', 'Motorman'),
     ('ER-3.000', 'Mechanic'),
     ('ER-4.000', 'Oiler'),
-    ('ER-5.000', 'Wiper/Assistant Mechanic'),
+    ('ER-5.000', 'Wiper'),
     ('ER-6.000', 'Fitter'),
     ('ER-7.000', 'Welder'),
     ('ER-8.000', 'Plumber'),

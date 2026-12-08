@@ -12741,6 +12741,138 @@ class StaffListEndpointTests(TestCase):
         self.assertEqual(body["count"], 64)
 
 
+class WiperRankCodeTests(TestCase):
+    """The Wiper position must carry the canonical code ``ER-5.000``.
+
+    The live ``Rank`` row of the Wiper carried the hand-typed code
+    ``ER5-0001`` -- a typo for ``ER-5.000``.  It has no dot, so the prefix
+    of every code the position handed out was the whole string and the
+    codes read ``ER5-0001.015``.  The people coded while the position was
+    still ``SYNC-068`` read ``SYNC-068.006``: one position, three
+    prefixes.
+
+    The repair gives the position its canonical code and rewrites the
+    codes it issued, keeping the number the person was given.
+    """
+
+    def setUp(self):
+        from api.models import RANKS
+        from api.rank_sync import repair_rank_code
+
+        self.repair = repair_rank_code
+        self.canonical = RANKS
+        self.wiper = Rank.objects.create(code="ER5-0001", name="Wiper")
+        self.users = [
+            _make_user(f"wiper{i}@example.com", "Wi", "Per%s" % i, role="Employee")
+            for i in range(4)
+        ]
+
+    def _assignment(self, index, code):
+        return UserRank.objects.create(
+            user=self.users[index], rank=self.wiper, assigned_code=code,
+        )
+
+    # ── the canonical table ─────────────────────────────────────────────
+
+    def test_the_canonical_table_carries_the_wiper_code(self):
+        self.assertIn(("ER-5.000", "Wiper"), self.canonical)
+
+    def test_no_canonical_position_is_called_wiper_assistant_mechanic(self):
+        # The combined name never existed as a position: the live table
+        # has "Wiper" and "Assistant Mechanic" as two separate positions,
+        # and the Wiper is the one with the code ER-5.000.
+        for _code, name in self.canonical:
+            self.assertNotEqual(name, "Wiper/Assistant Mechanic")
+
+    # ── the repair ──────────────────────────────────────────────────────
+
+    def test_the_repair_gives_the_position_its_canonical_code(self):
+        report = self.repair("Wiper", "ER-5.000", dry_run=False)
+        self.assertEqual(report["old_code"], "ER5-0001")
+        self.assertEqual(report["new_code"], "ER-5.000")
+        self.wiper.refresh_from_db()
+        self.assertEqual(self.wiper.code, "ER-5.000")
+
+    def test_the_repair_rewrites_the_codes_issued_under_an_older_prefix(self):
+        self._assignment(0, "SYNC-068.006")
+        self._assignment(1, "ER5-0001.015")
+
+        self.repair("Wiper", "ER-5.000", dry_run=False)
+
+        self.assertEqual(
+            UserRank.objects.get(user=self.users[0]).assigned_code, "ER-5.006")
+        self.assertEqual(
+            UserRank.objects.get(user=self.users[1]).assigned_code, "ER-5.015")
+
+    def test_the_repair_keeps_the_number_everyone_was_given(self):
+        for index, code in enumerate(["SYNC-068.001", "SYNC-068.002",
+                                      "ER5-0001.007", "ER5-0001.009"]):
+            self._assignment(index, code)
+
+        self.repair("Wiper", "ER-5.000", dry_run=False)
+
+        codes = sorted(
+            UserRank.objects.filter(user__in=self.users)
+            .values_list("assigned_code", flat=True)
+        )
+        self.assertEqual(
+            codes, ["ER-5.001", "ER-5.002", "ER-5.007", "ER-5.009"])
+
+    def test_the_repair_does_not_write_in_a_dry_run(self):
+        self._assignment(0, "ER5-0001.015")
+        report = self.repair("Wiper", "ER-5.000", dry_run=True)
+        self.assertEqual(report["rows_changed"], 1)
+        self.wiper.refresh_from_db()
+        self.assertEqual(self.wiper.code, "ER5-0001")
+        self.assertEqual(
+            UserRank.objects.get(user=self.users[0]).assigned_code,
+            "ER5-0001.015",
+        )
+
+    def test_the_repair_refuses_when_another_position_holds_the_code(self):
+        Rank.objects.create(code="ER-5.000", name="Somebody Else")
+        self._assignment(0, "ER5-0001.015")
+
+        report = self.repair("Wiper", "ER-5.000", dry_run=False)
+
+        self.assertIsNotNone(report["clash"])
+        self.assertEqual(report["rows_changed"], 0)
+        self.wiper.refresh_from_db()
+        self.assertEqual(self.wiper.code, "ER5-0001")
+
+    def test_the_repair_can_be_run_twice(self):
+        self._assignment(0, "SYNC-068.006")
+        self.repair("Wiper", "ER-5.000", dry_run=False)
+        second = self.repair("Wiper", "ER-5.000", dry_run=False)
+        self.assertEqual(second["rows_changed"], 0)
+        self.assertEqual(
+            UserRank.objects.get(user=self.users[0]).assigned_code, "ER-5.006")
+
+    def test_two_rows_with_the_same_number_do_not_collide(self):
+        # The same number under two different prefixes: one keeps it, the
+        # other moves on -- the codes of a position are unique.
+        self._assignment(0, "SYNC-068.006")
+        self._assignment(1, "ER5-0001.006")
+
+        self.repair("Wiper", "ER-5.000", dry_run=False)
+
+        codes = sorted(
+            UserRank.objects.filter(user__in=self.users)
+            .values_list("assigned_code", flat=True)
+        )
+        self.assertEqual(codes, ["ER-5.006", "ER-5.007"])
+        self.assertEqual(len(set(codes)), 2)
+
+    def test_the_next_wiper_gets_a_code_with_the_canonical_prefix(self):
+        self._assignment(0, "SYNC-068.006")
+        self.repair("Wiper", "ER-5.000", dry_run=False)
+        # the code is read from the row, the way every request reads it
+        self.wiper.refresh_from_db()
+
+        fresh = UserRank.objects.create(user=self.users[1], rank=self.wiper)
+        self.assertEqual(fresh.assigned_code, "ER-5.007")
+
+
 class ClearPrincipalTests(APITestCase):
     """Clearing a Principal: a blank clears it, an explicit null clears it.
 
