@@ -6645,6 +6645,212 @@ class SeafarerApplicationTravelDocsFuzzyMatchTests(TestCase):
         self.assertEqual(PersonalDocument.objects.filter(user=user).count(), 0)
 
 
+class PersonalDocumentUserFilterTests(APITestCase):
+    """The travel documents of ONE seafarer, not of everybody.
+
+    The admin form loads a crew member's travel documents with
+    ``GET /api/users/personal-documents/?user=<id>``
+    (services/Form/documentService.js).  The viewset ignored that
+    parameter, so an Admin / HR Manager / Recruiter got EVERY travel
+    document in the system: the Travel Documents table of one CV listed
+    other seafarers' passports, visas and seaman books instead of the
+    ones the CV actually carries.
+    """
+
+    URL = "/api/users/personal-documents/"
+
+    def setUp(self):
+        from api.models import PersonalDocument
+
+        self.admin = _make_admin("pd-admin@example.com")
+        self.hr = _make_hr("pd-hr@example.com")
+        self.recruiter = _make_recruiter("pd-rec@example.com")
+        self.crew = _make_user(
+            "pd-crew@example.com", "Sea", "Farer", role="Employee",
+        )
+        self.other = _make_user(
+            "pd-other@example.com", "Oth", "Er", role="Employee",
+        )
+
+        self.crew_doc = PersonalDocument.objects.create(
+            user=self.crew, document_type="Passport",
+            document_number="A1111111",
+        )
+        self.other_doc = PersonalDocument.objects.create(
+            user=self.other, document_type="US Visa B1/B2",
+            document_number="V-2222222",
+        )
+
+    def _rows(self, resp):
+        body = resp.json()
+        return body["results"] if isinstance(body, dict) else body
+
+    def _assert_only_the_requested_crew_member(self, user):
+        self.client.force_authenticate(user=user)
+        resp = self.client.get(self.URL, {"user": self.crew.id})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        rows = self._rows(resp)
+        self.assertEqual([r["id"] for r in rows], [self.crew_doc.id])
+
+    # ── the filter ──────────────────────────────────────────────────────
+
+    def test_the_admin_gets_only_the_requested_crew_members_documents(self):
+        self._assert_only_the_requested_crew_member(self.admin)
+
+    def test_an_hr_manager_gets_only_the_requested_crew_members_documents(self):
+        self._assert_only_the_requested_crew_member(self.hr)
+
+    def test_a_recruiter_gets_only_the_requested_crew_members_documents(self):
+        self._assert_only_the_requested_crew_member(self.recruiter)
+
+    def test_another_crew_members_documents_are_not_in_the_list(self):
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.get(self.URL, {"user": self.crew.id})
+        ids = [r["id"] for r in self._rows(resp)]
+        self.assertNotIn(self.other_doc.id, ids)
+
+    def test_the_crew_member_gets_their_own_documents(self):
+        self.client.force_authenticate(user=self.crew)
+        resp = self.client.get(self.URL, {"user": self.crew.id})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        self.assertEqual([r["id"] for r in self._rows(resp)], [self.crew_doc.id])
+
+    # ── the roles that do not have the filter ───────────────────────────
+
+    def test_without_the_filter_an_admin_still_sees_every_document(self):
+        # The role-based behaviour is unchanged: an admin can still list
+        # everything (the expiring-documents panel needs that).
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.get(self.URL)
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        ids = [r["id"] for r in self._rows(resp)]
+        self.assertIn(self.crew_doc.id, ids)
+        self.assertIn(self.other_doc.id, ids)
+
+    def test_an_employee_never_sees_another_crew_members_documents(self):
+        # The security boundary: `?user=` is a staff convenience, not a
+        # way for a seafarer to read somebody else's travel documents.
+        self.client.force_authenticate(user=self.crew)
+        resp = self.client.get(self.URL, {"user": self.other.id})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        ids = [r["id"] for r in self._rows(resp)]
+        self.assertNotIn(self.other_doc.id, ids)
+        self.assertIn(self.crew_doc.id, ids)
+
+    def test_a_broken_user_parameter_does_not_break_the_request(self):
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.get(self.URL, {"user": "not-an-id"})
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        ids = [r["id"] for r in self._rows(resp)]
+        self.assertIn(self.crew_doc.id, ids)
+
+
+class StaffOnlyUserFilterTests(APITestCase):
+    """`?user=` is a staff convenience, not an access control.
+
+    The seafarer application form loads a crew member's records with
+    `?user=<id>`.  Every one of those endpoints honours that parameter
+    for EVERYONE, so a seafarer could ask for somebody else's sea
+    services, references, next of kin, licences, courses and languages --
+    personal data of another person, including the phone numbers of
+    their family contacts.
+
+    An employee always gets their own records; only an Admin / HR
+    Manager / Recruiter may look at somebody else's.
+    """
+
+    URLS = [
+        "/api/users/references/",
+        "/api/users/sea-services/",
+        "/api/users/user-languages/",
+        "/api/users/next-of-kin/",
+        "/api/courses/",
+        "/api/my-licenses/",
+        "/api/vaccinations/",
+    ]
+
+    def setUp(self):
+        from api.models import (
+            NextOfKin, Reference, SeaService, UserLanguage,
+        )
+        from courses.models import Course
+        from licenses.models import DOCUMENT_NAME_CHOICES, UserLicense
+        from vaccinations.models import Vaccination
+
+        self.crew = _make_user(
+            "own-only-crew@example.com", "Sea", "Farer", role="Employee",
+        )
+        self.other = _make_user(
+            "own-only-other@example.com", "Oth", "Er", role="Employee",
+        )
+        self.admin = _make_admin("own-only-admin@example.com")
+
+        # One row per endpoint, owned by the OTHER seafarer.
+        self.other_rows = [
+            Reference.objects.create(
+                user=self.other, company_name="Some Company",
+                position="Steward", name="Family Contact",
+                tel="0100000000", email="family@example.com",
+            ),
+            SeaService.objects.create(
+                user=self.other, company_name="Some Company",
+                rank="Steward", vessel_name="MV Example",
+            ),
+            UserLanguage.objects.create(
+                user=self.other, language="English",
+            ),
+            NextOfKin.objects.create(
+                user=self.other, full_name="Family Contact",
+                relationship="Brother", phone="0100000000",
+            ),
+            Course.objects.create(
+                user=self.other, course_name="Basic Safety Training",
+            ),
+            UserLicense.objects.create(
+                user=self.other,
+                document_name=DOCUMENT_NAME_CHOICES[0][0],
+                document_number="LIC-1", country_of_issue="Egypt",
+            ),
+            Vaccination.objects.create(
+                user=self.other, name="Yellow Fever", number="YF-1",
+            ),
+        ]
+
+    def _rows(self, resp):
+        body = resp.json()
+        return body["results"] if isinstance(body, dict) else body
+
+    def test_an_employee_cannot_read_another_crew_members_records(self):
+        self.client.force_authenticate(user=self.crew)
+        for url in self.URLS:
+            with self.subTest(url=url):
+                resp = self.client.get(url, {"user": self.other.id})
+                self.assertEqual(resp.status_code, 200, resp.content[:200])
+                rows = self._rows(resp)
+                for row in rows:
+                    owner = row.get("user")
+                    if isinstance(owner, dict):
+                        owner = owner.get("id")
+                    self.assertNotEqual(
+                        str(owner), str(self.other.id),
+                        f"{url} returned another seafarer's row to an employee",
+                    )
+
+    def test_an_employee_still_gets_their_own_records(self):
+        self.client.force_authenticate(user=self.crew)
+        for url in self.URLS:
+            with self.subTest(url=url):
+                resp = self.client.get(url, {"user": self.crew.id})
+                self.assertEqual(resp.status_code, 200, resp.content[:200])
+
+    def test_an_admin_may_look_at_another_crew_members_records(self):
+        self.client.force_authenticate(user=self.admin)
+        for url in self.URLS:
+            with self.subTest(url=url):
+                resp = self.client.get(url, {"user": self.other.id})
+                self.assertEqual(resp.status_code, 200, resp.content[:200])
+
+
 class DedupePersonalDocumentsCommandTests(TestCase):
     """
     Management command ``dedupe_personal_documents`` keeps the best row

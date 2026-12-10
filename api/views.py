@@ -2870,10 +2870,20 @@ class ReferenceViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        user_id = self.request.query_params.get('user')
-        if user_id:
-            return Reference.objects.filter(user_id=user_id)
-        return Reference.objects.filter(user=self.request.user)
+        # Honour `?user=` so an admin/HR/Recruiter can list a specific
+        # crew member's references. An employee always gets their own:
+        # `?user=` is a staff convenience, not an access control --
+        # otherwise a seafarer could read another seafarer's reference
+        # contacts (a name, a phone number, an address).
+        user = self.request.user
+        if user.role in ['Admin', 'HR Manager', 'Recruiter']:
+            user_id = self.request.query_params.get('user')
+            if user_id:
+                try:
+                    return Reference.objects.filter(user_id=int(user_id))
+                except (TypeError, ValueError):
+                    pass
+        return Reference.objects.filter(user=user)
 
     def perform_create(self, serializer):
         user_id = self.request.data.get('user')
@@ -2901,10 +2911,17 @@ class SeaServiceViewSet(viewsets.ModelViewSet):
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_queryset(self):
-        user_id = self.request.query_params.get('user')
-        if user_id:
-            return SeaService.objects.filter(user_id=user_id)
-        return SeaService.objects.filter(user=self.request.user)
+        # Honour `?user=` so an admin/HR/Recruiter can list a specific
+        # crew member's sea service. An employee always gets their own.
+        user = self.request.user
+        if user.role in ['Admin', 'HR Manager', 'Recruiter']:
+            user_id = self.request.query_params.get('user')
+            if user_id:
+                try:
+                    return SeaService.objects.filter(user_id=int(user_id))
+                except (TypeError, ValueError):
+                    pass
+        return SeaService.objects.filter(user=user)
 
     def _resolve_user_id(self):
         """Pick the user_id this write targets — from the payload,
@@ -3985,13 +4002,16 @@ class UserLanguageViewSet(viewsets.ModelViewSet):
         # Honour `?user=` so an admin/HR can list a specific crew
         # member's language records from the form. Falls back to the
         # original role-based filter.
+        #
+        # Only a staff account may ask for somebody else: an employee
+        # always gets their own records.
         target_id = self.request.query_params.get("user")
-        if target_id:
+        user = self.request.user
+        if user.role in ['Admin', 'HR Manager'] and target_id:
             try:
                 return UserLanguage.objects.filter(user_id=int(target_id))
             except (TypeError, ValueError):
                 pass
-        user = self.request.user
         if user.role in ['Admin', 'HR Manager']:
             return UserLanguage.objects.all()
         return UserLanguage.objects.filter(user=user)
@@ -4022,7 +4042,24 @@ class PersonalDocumentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         if user.role in ['Admin', 'HR Manager', 'Recruiter']:
+            # Honour `?user=` so an admin/HR can list a specific crew
+            # member's travel documents from the form -- the frontend
+            # asks for `?user=<id>` (services/Form/documentService.js),
+            # the same way it asks for the courses, the sea services and
+            # the references.
+            #
+            # Without this the Travel Documents table of ONE seafarer
+            # listed EVERY travel document in the system: the admin
+            # opened a CV that has one passport and saw other
+            # seafarers' passports, visas and seaman books instead.
+            target_id = self.request.query_params.get('user')
+            if target_id:
+                try:
+                    return PersonalDocument.objects.filter(user_id=int(target_id))
+                except (TypeError, ValueError):
+                    pass
             return PersonalDocument.objects.all()
+        # An employee never gets to ask for somebody else's documents.
         return PersonalDocument.objects.filter(user=user)
 
     def perform_create(self, serializer):
@@ -4410,14 +4447,16 @@ class NextOfKinViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         # Honour `?user=` so an admin/HR/Recruiter can list a specific
-        # crew member's emergency contacts. Employees still get their own.
-        target_id = self.request.query_params.get("user")
-        if target_id:
-            try:
-                return NextOfKin.objects.filter(user_id=int(target_id))
-            except (TypeError, ValueError):
-                pass
+        # crew member's emergency contacts. Employees still get their own
+        # -- `?user=` is a staff convenience, not an access control.
         user = self.request.user
+        if user.role in ['Admin', 'HR Manager', 'Recruiter']:
+            target_id = self.request.query_params.get("user")
+            if target_id:
+                try:
+                    return NextOfKin.objects.filter(user_id=int(target_id))
+                except (TypeError, ValueError):
+                    pass
         if user.role in ['Admin', 'HR Manager', 'Recruiter']:
             return NextOfKin.objects.all()
         return NextOfKin.objects.filter(user=user)

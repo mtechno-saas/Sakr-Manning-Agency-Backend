@@ -11,10 +11,18 @@ class UserLicenseViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        user_id = self.request.query_params.get('user')
-        if user_id:
-            return UserLicense.objects.filter(user_id=user_id)
-        return UserLicense.objects.filter(user=self.request.user)
+        # Honour `?user=` so an admin/HR/Recruiter can list the licences
+        # of a specific crew member. An employee always gets their own:
+        # `?user=` is a staff convenience, not an access control.
+        user = self.request.user
+        if user.role in ("Admin", "HR Manager", "Recruiter"):
+            user_id = self.request.query_params.get('user')
+            if user_id:
+                try:
+                    return UserLicense.objects.filter(user_id=int(user_id))
+                except (TypeError, ValueError):
+                    pass
+        return UserLicense.objects.filter(user=user)
 
     def perform_create(self, serializer):
         user_id = self.request.data.get('user')

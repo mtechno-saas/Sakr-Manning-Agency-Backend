@@ -38,13 +38,19 @@ class CourseViewSet(viewsets.ModelViewSet):
         # Mirrors perform_create: honour `?user=` so an admin/HR/Recruiter
         # can list the courses of a specific crew member. Falls back to
         # "own courses" for an employee that does not supply ?user=.
-        user_id = self.request.query_params.get("user")
-        if user_id:
-            try:
-                return Course.objects.filter(user_id=int(user_id))
-            except (TypeError, ValueError):
-                pass
-        return Course.objects.filter(user=self.request.user)
+        #
+        # Only a staff account may ask for somebody else: an employee
+        # always gets their own courses -- `?user=` is a staff
+        # convenience, not an access control.
+        user = self.request.user
+        if user.role in ("Admin", "HR Manager", "Recruiter"):
+            user_id = self.request.query_params.get("user")
+            if user_id:
+                try:
+                    return Course.objects.filter(user_id=int(user_id))
+                except (TypeError, ValueError):
+                    pass
+        return Course.objects.filter(user=user)
 
 # 2. The separate function for Downloading
 @api_view(['GET'])
