@@ -7763,6 +7763,141 @@ class ContractExpiredStatusTests(APITestCase):
         self.assertEqual(old.status, "Expired")
 
 
+class ContractDashboardFilterTests(APITestCase):
+    """The Contracts table sends its filters in a format the API accepts.
+
+    The dashboard's multi-select joins the selected values with ","
+    (so `?user=1,2`, `?status=A,B`), and it names four filters the API
+    did not know at all: `position`, `start_date_from`, `start_date_to`
+    and `expiry_status` (plus `search`).
+
+    Before this:
+      * `?status=Signed,Active` answered 400 ("Signed,Active is not one
+        of the available choices"),
+      * `?user=1,2` answered an EMPTY LIST (the ids were not digits),
+      * and the date / position / expiry / search controls did nothing.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from datetime import date, timedelta
+        from api.models import Users, Rank, Contract
+        from companies.models import Company
+        from ships.models import Ship
+
+        cls.admin = Users.objects.create_user(
+            email="admin-contractdash@example.com",
+            password="adminpass",
+        )
+        cls.admin.role = "Admin"
+        cls.admin.is_staff = True
+        cls.admin.save()
+
+        cls.company = Company.objects.create(company_name="Dash Co")
+        cls.ship = Ship.objects.create(
+            ship_name="MV Dash Test",
+            imo_number="6666666",
+            company=cls.company,
+        )
+        cls.rank = Rank.objects.create(code="STW", name="Steward")
+
+        cls.user_a = Users.objects.create_user(
+            email="dash-a@example.com", password="x", first_name="Ahmed",
+        )
+        cls.user_b = Users.objects.create_user(
+            email="dash-b@example.com", password="x", first_name="Mahmoud",
+        )
+        for u in (cls.user_a, cls.user_b):
+            u.role = "Employee"
+            u.save()
+
+        # A: signed off long ago -> the "expired" bucket.
+        cls.contract_a = Contract.objects.create(
+            user=cls.user_a,
+            ship=cls.ship,
+            company=cls.company,
+            rank=cls.rank,
+            sign_on_date=date.today() - timedelta(days=400),
+            sign_off_date=date.today() - timedelta(days=30),
+            status="Signed",
+        )
+        # B: signed off in a year -> the "active" bucket.
+        cls.contract_b = Contract.objects.create(
+            user=cls.user_b,
+            ship=cls.ship,
+            company=cls.company,
+            rank=cls.rank,
+            sign_on_date=date.today() - timedelta(days=30),
+            sign_off_date=date.today() + timedelta(days=365),
+            status="Active",
+        )
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        refresh = RefreshToken.for_user(self.admin)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}"
+        )
+
+    def _ids(self, query):
+        resp = self.client.get(f"/api/contracts/?{query}")
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        body = resp.json()
+        results = body if isinstance(body, list) else body.get("results", [])
+        return sorted(r["id"] for r in results)
+
+    def test_the_status_filter_accepts_comma_joined_values(self):
+        ids = self._ids("status=Signed,Active")
+        self.assertEqual(ids, sorted([self.contract_a.id, self.contract_b.id]))
+
+    def test_the_status_filter_still_rejects_a_typo(self):
+        resp = self.client.get("/api/contracts/?status=NotAStatus")
+        self.assertEqual(resp.status_code, 400, resp.content[:300])
+
+    def test_the_user_filter_accepts_comma_joined_ids(self):
+        ids = self._ids(f"user={self.user_a.id},{self.user_b.id}")
+        self.assertEqual(ids, sorted([self.contract_a.id, self.contract_b.id]))
+
+    def test_the_user_filter_accepts_repeated_ids(self):
+        ids = self._ids(f"user={self.user_a.id}&user={self.user_b.id}")
+        self.assertEqual(ids, sorted([self.contract_a.id, self.contract_b.id]))
+
+    def test_the_position_filter_is_the_rank_filter(self):
+        ids = self._ids(f"position={self.rank.id}")
+        self.assertEqual(ids, sorted([self.contract_a.id, self.contract_b.id]))
+
+    def test_the_start_date_filter_is_the_sign_on_filter(self):
+        from datetime import date, timedelta
+        start = (date.today() - timedelta(days=400)).isoformat()
+        by_ui = self._ids(f"start_date_from={start}")
+        by_api = self._ids(f"sign_on_from={start}")
+        self.assertEqual(by_ui, by_api)
+        # both contracts were signed on after that date
+        self.assertEqual(by_ui, sorted([self.contract_a.id, self.contract_b.id]))
+        # and a later cut-off leaves only the newer one
+        later = (date.today() - timedelta(days=200)).isoformat()
+        self.assertEqual(self._ids(f"start_date_from={later}"), [self.contract_b.id])
+
+    def test_the_expiry_status_filter(self):
+        """The dashboard's buckets, with the frontend's own thresholds."""
+        expired = self._ids("expiry_status=expired")
+        self.assertEqual(expired, [self.contract_a.id])
+        active = self._ids("expiry_status=active")
+        self.assertEqual(active, [self.contract_b.id])
+        # the stat pills spell the buckets with a capital letter
+        self.assertEqual(self._ids("expiry_status=Expired"), expired)
+
+    def test_the_search_filter_matches_the_seafarer(self):
+        ids = self._ids("search=Ahmed")
+        self.assertEqual(ids, [self.contract_a.id])
+
+    def test_the_search_filter_matches_the_vessel(self):
+        ids = self._ids("search=Dash")
+        self.assertEqual(
+            ids, sorted([self.contract_a.id, self.contract_b.id])
+        )
+
+
 class CVSubmissionPositionFilterTests(APITestCase):
     """
     Regression: GET /api/cv-submissions/?position=35&position=38 must

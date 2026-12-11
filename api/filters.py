@@ -365,7 +365,10 @@ class UsersFilter(django_filters.FilterSet):
     company_name = django_filters.CharFilter(method="filter_company_name")
 
     def filter_company(self, queryset, name, value):
-        ids = [int(v) for v in self.request.GET.getlist("company") if str(v).strip().isdigit()]
+        # `_strings_for` splits the comma-joined form the dashboard
+        # sends (`?company=1,2`) as well as the repeated form.
+        ids = [int(v) for v in (self._strings_for("company") or [])
+               if str(v).strip().isdigit()]
         if not ids:
             return queryset
         return queryset.filter(contracts__company__id__in=ids).distinct()
@@ -456,7 +459,10 @@ class UsersFilter(django_filters.FilterSet):
         return queryset.filter(q).distinct()
 
     def filter_ship(self, queryset, name, value):
-        ids = [int(v) for v in self.request.GET.getlist("ship") if str(v).strip().isdigit()]
+        # `_strings_for` splits the comma-joined form the dashboard
+        # sends (`?ship=1,2`) as well as the repeated form.
+        ids = [int(v) for v in (self._strings_for("ship") or [])
+               if str(v).strip().isdigit()]
         if not ids:
             return queryset
         return queryset.filter(contracts__ship__id__in=ids).distinct()
@@ -881,6 +887,54 @@ class ShipFilter(django_filters.FilterSet):
         return queryset.none()
 
 
+class CommaMultipleChoiceField(django_filters.fields.MultipleChoiceField):
+    """A MultipleChoiceField that also accepts comma-joined values.
+
+    The dashboard's multi-select joins the selected values with ","
+    (`params.append(key, ["a","b"].join(","))`), so the request is
+    `?status=Signed,Active` -- one raw value, not two.  Django's
+    MultipleChoiceField treats that as a single (invalid) choice and
+    answers 400: "Signed,Active is not one of the available choices".
+
+    Splitting on the comma makes the dashboard's format work while the
+    repeated form (?status=A&status=B) keeps working too.
+    """
+
+    def prepare_value(self, value):
+        if not isinstance(value, (list, tuple)):
+            value = [value]
+        out = []
+        for item in value:
+            for part in str(item).split(","):
+                part = part.strip()
+                if part:
+                    out.append(part)
+        return out
+
+    def to_python(self, value):
+        """Split the comma-joined values BEFORE the choices are checked.
+
+        `to_python` runs before `validate`, so the split list is what
+        the choice check sees -- "Signed,Active" becomes
+        ["Signed", "Active"] instead of one invalid choice.
+        """
+        if isinstance(value, (list, tuple)):
+            out = []
+            for item in value:
+                for part in str(item).split(","):
+                    part = part.strip()
+                    if part:
+                        out.append(part)
+            value = out
+        return super().to_python(value)
+
+
+class CommaMultipleChoiceFilter(django_filters.MultipleChoiceFilter):
+    """`MultipleChoiceFilter` with the comma-aware field."""
+
+    field_class = CommaMultipleChoiceField
+
+
 class ContractFilter(django_filters.FilterSet):
     user = django_filters.CharFilter(method="filter_user")
     ship = django_filters.CharFilter(method="filter_ship")
@@ -893,7 +947,7 @@ class ContractFilter(django_filters.FilterSet):
     # no Signed contracts existed). MultipleChoiceFilter also natively
     # handles repeated query params (?status=A&status=B) and returns
     # the union via MultipleChoiceField.
-    status = django_filters.MultipleChoiceFilter(
+    status = CommaMultipleChoiceFilter(
         field_name="status",
         choices=Contract.CONTRACT_STATUS,
     )
@@ -905,18 +959,42 @@ class ContractFilter(django_filters.FilterSet):
 
     applicant_name = django_filters.CharFilter(field_name="user__first_name", lookup_expr="icontains")
 
+    # ── the names the dashboard sends ─────────────────────────────────
+    # The Contracts table sends `position`, `start_date_from`,
+    # `start_date_to`, `expiry_status` and `search`; the API only knew
+    # `rank`, `sign_on_from`, `sign_on_to` and nothing -- so those four
+    # filter controls did nothing at all.  They are accepted here under
+    # BOTH names so the dashboard works as designed.
+    position = django_filters.CharFilter(method="filter_position")
+    start_date_from = django_filters.DateFilter(field_name="sign_on_date", lookup_expr="gte")
+    start_date_to = django_filters.DateFilter(field_name="sign_on_date", lookup_expr="lte")
+    expiry_status = django_filters.CharFilter(method="filter_expiry_status")
+    search = django_filters.CharFilter(method="filter_search")
+
     class Meta:
         model = Contract
         fields = ["user", "ship", "company", "rank", "status"]
 
     def _ids_for(self, param_name):
-        """Pull repeated ?key=1&key=2 values from the request, parse as ints."""
+        """Pull the ids of a multi-value param, parsed as ints.
+
+        Two forms are accepted:
+          * repeated params    ?user=1&user=2
+          * a comma-joined one ?user=1,2
+
+        The dashboard sends the COMMA form (its multi-select joins the
+        values with ",").  The comma form used to come back as an EMPTY
+        LIST -- the ids were not digits, so the filter matched nothing.
+        """
         raw = self.request.GET.getlist(param_name)
         if not raw:
             return None
-        ids = [int(v) for v in raw if str(v).strip().isdigit()]
-        if not ids:
-            return []
+        ids = []
+        for value in raw:
+            for part in str(value).split(","):
+                part = part.strip()
+                if part.isdigit():
+                    ids.append(int(part))
         return ids
 
     def filter_user(self, queryset, name, value):
@@ -950,3 +1028,78 @@ class ContractFilter(django_filters.FilterSet):
         if not ids:
             return queryset.none()
         return queryset.filter(rank__id__in=ids)
+
+    def filter_position(self, queryset, name, value):
+        """`position` is the dashboard's name for `rank` (the rank ids)."""
+        ids = self._ids_for("position")
+        if ids is None:
+            return queryset
+        if not ids:
+            return queryset.none()
+        return queryset.filter(rank__id__in=ids)
+
+    def filter_expiry_status(self, queryset, name, value):
+        """The dashboard's expiry buckets, with the same thresholds.
+
+        The frontend computes them client-side (documentsApi.
+        getExpiryCategory) with these exact boundaries, measured from
+        the sign-off date:
+
+          expired  sign_off_date < today
+          critical today <= sign_off_date <= today + 14 days
+          warning  +15 .. +30 days
+          notice   +31 .. +90 days
+          active   more than 90 days
+
+        The dashboard sends the values in two spellings ("expired" in the
+        filter dropdown, "Critical" in the stat pills), so they are
+        matched case-insensitively.
+        """
+        from datetime import timedelta
+        from django.utils import timezone
+
+        raw = self.request.GET.getlist("expiry_status")
+        buckets = set()
+        for item in raw:
+            for part in str(item).split(","):
+                part = part.strip().lower()
+                if part:
+                    buckets.add(part)
+        if not buckets:
+            return queryset
+
+        today = timezone.localdate()
+        q = Q()
+        for bucket in buckets:
+            if bucket == "expired":
+                q |= Q(sign_off_date__lt=today)
+            elif bucket == "critical":
+                q |= Q(sign_off_date__gte=today,
+                       sign_off_date__lte=today + timedelta(days=14))
+            elif bucket == "warning":
+                q |= Q(sign_off_date__gte=today + timedelta(days=15),
+                       sign_off_date__lte=today + timedelta(days=30))
+            elif bucket == "notice":
+                q |= Q(sign_off_date__gte=today + timedelta(days=31),
+                       sign_off_date__lte=today + timedelta(days=90))
+            elif bucket == "active":
+                q |= Q(sign_off_date__gt=today + timedelta(days=90))
+            # an unknown bucket is ignored (no error) -- the dashboard
+            # only ever sends the five above.
+        return queryset.filter(q).distinct()
+
+    def filter_search(self, queryset, name, value):
+        """Free text over the seafarer, the vessel and the principal."""
+        terms = [t.strip() for t in str(value).split(",") if t.strip()]
+        if not terms:
+            return queryset
+        q = Q()
+        for term in terms:
+            q |= (
+                Q(user__first_name__icontains=term)
+                | Q(user__middle_name__icontains=term)
+                | Q(user__email__icontains=term)
+                | Q(ship__ship_name__icontains=term)
+                | Q(company__company_name__icontains=term)
+            )
+        return queryset.filter(q).distinct()
