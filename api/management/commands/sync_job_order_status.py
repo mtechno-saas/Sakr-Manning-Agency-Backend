@@ -51,7 +51,17 @@ class Command(BaseCommand):
 
         changed = []
         unchanged = 0
-        for jo in JobOrder.objects.all().select_related("company"):
+        closed = 0
+        job_orders = (
+            JobOrder.objects.all()
+            .select_related("company")
+            .prefetch_related("positions__contracts")
+        )
+        for jo in job_orders:
+            if jo.status not in ("Open", "Full Filled"):
+                # A "Close" order was closed on purpose -- never reopen it.
+                closed += 1
+                continue
             truth = "Full Filled" if jo.is_fully_filled() else "Open"
             if jo.status != truth:
                 changed.append({
@@ -63,14 +73,14 @@ class Command(BaseCommand):
                 })
                 if not dry_run:
                     jo.status = truth
-                    jo.save(update_fields=["status"])
+                    jo.save(update_fields=["status", "updated_at"])
             else:
                 unchanged += 1
 
         verb = "Would change" if dry_run else "Changed"
         self.stdout.write(self.style.SUCCESS(
             f"{verb} {len(changed)} JobOrder row(s); "
-            f"{unchanged} already correct."
+            f"{unchanged} already correct; {closed} closed (left alone)."
         ))
 
         for row in changed:

@@ -95,55 +95,68 @@ class JobOrder(models.Model):
     def is_fully_filled(self) -> bool:
         """
         True when every position under this job order has been fully
-        filled. A position counts as fully filled only when its
-        quantity > 0 AND the number of contracts linked to it is >=
-        quantity. Positions with quantity=0 (data quality edge case
-        — e.g. imported legacy data) are SKIPPED, not failed — they
-        don't block the order from being marked "fully filled".
+        filled.
 
-        Contract statuses that count as "signed" (i.e. the slot is
-        taken):
-          - Active
-          - Signed
-          - Pending Signature
-          - Pending
-          - Completed
-        Draft and Cancelled do NOT count (the slot is free again).
+        `JobOrderPosition.quantity` is the REQUIRED TOTAL -- it is NOT
+        decremented when a contract is created (see the qty-display patch
+        in api/serializer.py: `remaining_slots` is a computed field,
+        quantity - filled_slots).
 
-        NOTE: previously this only checked "Active" and "Signed",
-        which made the UI's "remaining=0" disagree with the
-        backend's "fully_filled" when the contract was in
-        Pending Signature (the Contract Setup form's default).
-        The UI counts Pending Signature as signed, so the backend
-        must too.
+        The "signed" slot count is the number of contracts in a
+        slot-holding status (Active / Signed) -- the SAME number the
+        dashboard shows in the SIGNED column, so "remaining = 0" and
+        "Full Filled" always agree.
 
-        NOTE 2: an earlier version of this method used
-        `if pos.quantity <= 0: return False` (early-out), which
-        caused legacy positions with quantity=0 (e.g. the ETO
-        position on HORIZON ATHANASIA in the 2026-09-04 incident)
-        to be permanently reported as "not fully filled" even
-        when a contract was assigned. `continue` is the correct
-        behaviour here.
+        So a position is filled when  filled >= quantity.
+
+        NOTE: this method used to read `pos.quantity` as the REMAINING
+        slots (the pre-qty-display-patch model, where creating a
+        contract decremented it).  Under the current model that made
+        every position with quantity > 0 look "not filled", so:
+          * the auto-flip to "Full Filled" never fired, and
+          * an order that WAS filled kept the stale "Full Filled" status
+            forever (the Job Vacancies table showed REQUIRED 13 /
+            SIGNED 1 / REMAINING 12 with status "Full Filled").
+
+        Positions with quantity <= 0 (legacy / imported rows, e.g. the
+        ETO position on HORIZON ATHANASIA in the 2026-09-04 incident)
+        are SKIPPED, not failed -- they don't block the order.
+
+        No positions at all -> not "fully filled" (no work was
+        requested to begin with).
         """
-        filled_statuses = (
-            "Active", "Signed", "Pending Signature", "Pending", "Completed",
-        )
-        for pos in self.positions.all():
-            # remaining-slots-check
-            # pos.quantity is the POST-decrement value (= remaining slots).
-            # So pos.quantity > 0 means the position still has open slots.
-            if pos.quantity > 0:
-                return False
-            # pos.quantity < 0 is the legacy / data-quality edge case; skip it.
-            if pos.quantity < 0:
-                # remaining-slots-check: legacy negative-quantity positions don't block
+        positions = list(self.positions.all())
+        if not positions:
+            return False
+        for pos in positions:
+            # Legacy / data-quality edge case: quantity <= 0 means
+            # "no slots requested" -> skip, don't block the order.
+            if not pos.quantity or pos.quantity <= 0:
                 continue
-            # pos.quantity == 0 (saturated). Sanity-check at least 1 signed contract.
-            if not any(c.status in filled_statuses for c in pos.contracts.all()):
+            if pos.filled_slot_count() < pos.quantity:
                 return False
-        # No positions at all -> not "fully filled" (no work was
-        # requested to begin with).
-        return self.positions.exists()
+        return True
+
+    def refresh_status_from_fill(self):
+        """
+        Reconcile this order's `status` with the truth.
+
+          - every position filled  -> "Full Filled"
+          - otherwise             -> "Open"
+
+        Only "Open" and "Full Filled" are reconciled: a "Close" order was
+        closed on purpose and is never touched.
+
+        Returns True when the status was changed.
+        """
+        if self.status not in ("Open", "Full Filled"):
+            return False
+        truth = "Full Filled" if self.is_fully_filled() else "Open"
+        if truth == self.status:
+            return False
+        self.status = truth
+        self.save(update_fields=["status", "updated_at"])
+        return True
 
 
 class JobOrderPosition(models.Model):
@@ -166,4 +179,16 @@ class JobOrderPosition(models.Model):
 
     def __str__(self):
         return f"{self.rank} ({self.quantity}) for {self.job_order.reference_number}"
+
+    #: Contract statuses that count as "this slot is taken" -- the SAME
+    #: set the dashboard's SIGNED column counts, so "remaining = 0" and
+    #: "Full Filled" always agree.
+    FILLED_CONTRACT_STATUSES = ("Active", "Signed")
+
+    def filled_slot_count(self) -> int:
+        """How many of this position's slots are taken."""
+        return len([
+            c for c in self.contracts.all()
+            if c.status in self.FILLED_CONTRACT_STATUSES
+        ])
 

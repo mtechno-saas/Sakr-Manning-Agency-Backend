@@ -386,6 +386,43 @@ class JobOrderPositionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED
         )
 
+    def _reconcile_job_orders(self, job_orders):
+        """Re-evaluate the status of the given Job Orders.
+
+        A position's `quantity` is the REQUIRED total, so adding,
+        editing or removing one changes how full the order is: an order
+        with REQUIRED 13 / SIGNED 1 / REMAINING 12 must not read
+        "Full Filled". See JobOrder.refresh_status_from_fill().
+        """
+        seen = []
+        for job_order in job_orders:
+            if job_order is None:
+                continue
+            if any(j.id == job_order.id for j in seen):
+                continue
+            seen.append(job_order)
+            job_order.refresh_status_from_fill()
+
+    def perform_create(self, serializer):
+        created = serializer.save()
+        instances = created if isinstance(created, list) else [created]
+        self._reconcile_job_orders(
+            [getattr(p, 'job_order', None) for p in instances]
+        )
+
+    def perform_update(self, serializer):
+        old_order = serializer.instance.job_order
+        updated = serializer.save()
+        self._reconcile_job_orders(
+            [old_order, getattr(updated, 'job_order', None)]
+        )
+
+    def perform_destroy(self, instance):
+        job_order = instance.job_order
+        super().perform_destroy(instance)
+        # The position is gone now -- the order may have lost a slot.
+        self._reconcile_job_orders([job_order])
+
     @action(detail=False, methods=['post'], url_path='apply')
     def apply(self, request):
         """

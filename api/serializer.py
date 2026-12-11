@@ -1851,15 +1851,12 @@ class ContractSerializer(serializers.ModelSerializer):
         if contract.ship and contract.user:
             contract.ship.crew.add(contract.user)
 
-        # Auto-flip the parent JobOrder status to "Full Filled" when
-        # every position under it is fully filled. Without this, the
-        # list view shows remaining=0 but status="Open", which the
-        # user can't reconcile.
+        # Reconcile the parent JobOrder's status with the truth: when
+        # every position under it is filled it becomes "Full Filled",
+        # and when a slot opens up again it goes back to "Open".
+        # See JobOrder.refresh_status_from_fill().
         if contract.job_position and contract.job_position.job_order:
-            jo = contract.job_position.job_order
-            if jo.is_fully_filled() and jo.status != 'Full Filled':
-                jo.status = 'Full Filled'
-                jo.save(update_fields=['status'])
+            contract.job_position.job_order.refresh_status_from_fill()
 
         # Apply Seafarer Application updates to the linked user
         if seafarer_data and contract.user:
@@ -1912,6 +1909,7 @@ class ContractSerializer(serializers.ModelSerializer):
 
         old_ship = instance.ship
         old_user = instance.user
+        old_job_position = instance.job_position
 
         contract = super().update(instance, validated_data)
 
@@ -1921,6 +1919,21 @@ class ContractSerializer(serializers.ModelSerializer):
                 old_ship.crew.remove(old_user)
             if contract.ship and contract.user:
                 contract.ship.crew.add(contract.user)
+
+        # A contract that changes its status changes how full its
+        # position is (Signed -> Cancelled frees the slot, Cancelled ->
+        # Signed takes one), so the parent Job Order's status has to be
+        # reconciled again -- for the order it left and the one it moved
+        # to. See JobOrder.refresh_status_from_fill().
+        touched_orders = []
+        for pos in (old_job_position, contract.job_position):
+            if pos is None:
+                continue
+            jo = pos.job_order
+            if jo is not None and not any(j.id == jo.id for j in touched_orders):
+                touched_orders.append(jo)
+        for jo in touched_orders:
+            jo.refresh_status_from_fill()
 
         # Apply Seafarer Application updates to the linked user
         if seafarer_data and contract.user:

@@ -5862,24 +5862,23 @@ class JobOrderAutoFullFilledStatusTests(APITestCase):
         contract is assigned. This was the 2026-09-04 incident
         with the ETO position on HORIZON ATHANASIA.
 
-        Simulates: contract was created when quantity=1, the
-        ContractSerializer.create() then auto-decremented to 0,
-        so the position now has quantity=0 but still 1 contract
-        filling the (zero) slots. The order should be Full Filled.
+        Simulates: a legacy position row that was imported with
+        quantity=0 while a contract fills it. (`quantity` is the
+        REQUIRED total and is not decremented by the contract create,
+        so the legacy row has to be written as it is.)
         """
-        # Create the contract first (with quantity=1)
+        # Create the contract first (quantity=1 -> one slot taken)
         r = self._create_contract()
         self.assertEqual(r.status_code, http_status.HTTP_201_CREATED)
-        # Now the auto-decrement brought quantity down to 0
-        self.job_position.refresh_from_db()
-        self.assertEqual(self.job_position.quantity, 0)
+        # Now the legacy row: the position was imported with quantity=0
+        self.job_position.quantity = 0
+        self.job_position.save()
         self.job_order.refresh_from_db()
         # quantity=0 should NOT block the flip
         self.assertEqual(
             self.job_order.status, "Full Filled",
-            "Position with quantity=0 (auto-decremented after the "
-            "last contract was created) should be skipped by "
-            "is_fully_filled(), not failed"
+            "Position with quantity=0 (legacy imported row) should be "
+            "skipped by is_fully_filled(), not failed"
         )
 
 
@@ -5992,6 +5991,237 @@ class SyncJobOrderStatusCommandTests(TestCase):
         self._call()
         self.jo_c.refresh_from_db()
         self.assertEqual(self.jo_c.status, "Open")
+
+    def test_a_closed_order_is_left_alone(self):
+        """A "Close" order was closed on purpose -- never reopen it."""
+        self.jo_c.status = "Close"
+        self.jo_c.save()
+        self._call()
+        self.jo_c.refresh_from_db()
+        self.assertEqual(self.jo_c.status, "Close")
+
+
+class JobOrderStatusReconcileTests(APITestCase):
+    """The Job Order's status follows its positions.
+
+    The Job Vacancies table showed REQUIRED 13 / SIGNED 1 / REMAINING 12
+    with the status "Full Filled": the order WAS filled when the
+    position had a single slot, the position was then edited to 13, and
+    nothing re-evaluated the order.
+
+    `JobOrderPosition.quantity` is the REQUIRED total (it is not
+    decremented when a contract is created), so the status has to be
+    reconciled whenever a position or a contract changes.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from datetime import date
+        from api.models import Users, Rank, Contract
+        from companies.models import Company, JobOrder, JobOrderPosition
+
+        cls.admin = Users.objects.create_user(
+            email="admin-jobreconcile@example.com",
+            password="adminpass",
+        )
+        cls.admin.role = "Admin"
+        cls.admin.is_staff = True
+        cls.admin.save()
+
+        cls.company = Company.objects.create(company_name="Reconcile Co")
+        cls.rank = Rank.objects.create(code="STW", name="Steward")
+        cls.job_order = JobOrder.objects.create(
+            company=cls.company,
+            reference_number="JO-RECONCILE-001",
+            request_date=date.today(),
+            target_joining_date=date.today(),
+            status="Open",
+        )
+        cls.position = JobOrderPosition.objects.create(
+            job_order=cls.job_order,
+            rank=cls.rank,
+            quantity=13,
+        )
+        cls.seafarer = Users.objects.create_user(
+            email="seafarer-jobreconcile@example.com",
+            password="x",
+            first_name="Ahmed",
+        )
+        cls.seafarer.role = "Employee"
+        cls.seafarer.save()
+        # One signed contract -> 1 of the 13 slots taken.
+        cls.contract = Contract.objects.create(
+            user=cls.seafarer,
+            company=cls.company,
+            job_position=cls.position,
+            rank=cls.rank,
+            sign_on_date=date.today(),
+            status="Active",
+        )
+
+        # A second order that can actually be filled: one slot, one
+        # contract that is NOT signed yet.
+        cls.full_order = JobOrder.objects.create(
+            company=cls.company,
+            reference_number="JO-RECONCILE-002",
+            request_date=date.today(),
+            target_joining_date=date.today(),
+            status="Open",
+        )
+        cls.full_position = JobOrderPosition.objects.create(
+            job_order=cls.full_order,
+            rank=cls.rank,
+            quantity=1,
+        )
+        # A second seafarer: the overlap check refuses two contracts for
+        # the same person over the same period.
+        cls.seafarer2 = Users.objects.create_user(
+            email="seafarer2-jobreconcile@example.com",
+            password="x",
+            first_name="Mahmoud",
+        )
+        cls.seafarer2.role = "Employee"
+        cls.seafarer2.save()
+        cls.full_contract = Contract.objects.create(
+            user=cls.seafarer2,
+            company=cls.company,
+            job_position=cls.full_position,
+            rank=cls.rank,
+            sign_on_date=date.today(),
+            status="Draft",
+        )
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        refresh = RefreshToken.for_user(self.admin)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}"
+        )
+
+    def test_the_stale_status_is_reconciled_to_open(self):
+        """REQUIRED 13 / SIGNED 1 -> the order must be "Open"."""
+        from companies.models import JobOrder
+        self.assertEqual(self.job_order.status, "Open")
+        # Force the stale state the user was looking at.
+        JobOrder.objects.filter(id=self.job_order.id).update(status="Full Filled")
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Full Filled")
+        # Any change on the position reconciles it.
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"quantity": 12},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Open")
+
+    def test_editing_the_quantity_reconciles_the_status(self):
+        """13 required / 1 signed -> 1 required / 1 signed = Full Filled."""
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Open")
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"quantity": 1},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Full Filled")
+        # ... and back again
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"quantity": 13},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Open")
+
+    def test_a_contract_status_change_reconciles_the_status(self):
+        """Signed -> Cancelled frees the slot -> the order goes back to Open."""
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Open")
+        r = self.client.patch(
+            f"/api/contracts/{self.contract.id}/",
+            {"status": "Cancelled"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, "Cancelled")
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Open")
+
+    def test_a_signed_contract_flips_the_order_to_full_filled(self):
+        """The other direction: the last slot gets taken."""
+        self.full_order.refresh_from_db()
+        self.assertEqual(self.full_order.status, "Open")
+        r = self.client.patch(
+            f"/api/contracts/{self.full_contract.id}/",
+            {"status": "Signed"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.full_order.refresh_from_db()
+        self.assertEqual(self.full_order.status, "Full Filled")
+
+    def test_deleting_a_contract_reconciles_the_status(self):
+        """Deleting the only contract frees the slot -> back to Open."""
+        self.client.patch(
+            f"/api/contracts/{self.full_contract.id}/",
+            {"status": "Signed"},
+            format="json",
+        )
+        self.full_order.refresh_from_db()
+        self.assertEqual(self.full_order.status, "Full Filled")
+        r = self.client.delete(f"/api/contracts/{self.full_contract.id}/")
+        self.assertEqual(r.status_code, 204, r.content[:300])
+        self.full_order.refresh_from_db()
+        self.assertEqual(self.full_order.status, "Open")
+
+    def test_a_closed_order_is_never_reconciled(self):
+        """A "Close" order stays closed, whatever happens below it."""
+        self.job_order.status = "Close"
+        self.job_order.save()
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"quantity": 1},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Close")
+
+    def test_the_status_dropdown_writes_through_to_the_order(self):
+        """The Job Vacancies table PATCHes the status on the position."""
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"status": "Close"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.job_order.refresh_from_db()
+        self.assertEqual(self.job_order.status, "Close")
+        # the row still shows the order's status
+        body = r.json()
+        self.assertEqual(body["status"], "Close")
+
+    def test_the_status_dropdown_rejects_a_bogus_status(self):
+        r = self.client.patch(
+            f"/api/companies/job-positions/{self.position.id}/",
+            {"status": "Banana"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 400, r.content[:300])
+
+    def test_the_position_row_shows_the_order_status(self):
+        """The read side: every position row shows the ORDER's status."""
+        self.job_order.status = "Full Filled"
+        self.job_order.save()
+        r = self.client.get(f"/api/companies/job-positions/{self.position.id}/")
+        self.assertEqual(r.status_code, 200, r.content[:300])
+        self.assertEqual(r.json()["status"], "Full Filled")
 
 
 # ============================================================================

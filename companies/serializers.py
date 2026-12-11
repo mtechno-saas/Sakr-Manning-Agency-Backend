@@ -177,7 +177,16 @@ class CompanySerializer(serializers.ModelSerializer):
 
 class JobOrderPositionSerializer(serializers.ModelSerializer):
     rank_name = serializers.CharField(source='rank.name', read_only=True)
-    status = serializers.CharField(source='job_order.status', read_only=True)
+    # The status belongs to the PARENT Job Order, not to the position.
+    # It is READ (it is shown on every position row of the same order),
+    # and it is WRITABLE: the Job Vacancies table PATCHes
+    # {"status": ...} on the position, so the write has to land
+    # somewhere -- on the order. See _apply_status().
+    status = serializers.ChoiceField(
+        choices=JobOrder.STATUS_CHOICES,
+        required=False,
+        help_text="The parent Job Order's status (Open / Close / Full Filled).",
+    )
     company_name = serializers.CharField(source='job_order.company.company_name', read_only=True)
     ship_name = serializers.CharField(source='job_order.ship.ship_name', read_only=True, default=None)
     
@@ -203,7 +212,7 @@ class JobOrderPositionSerializer(serializers.ModelSerializer):
     def get_filled_slots(self, obj):
         if hasattr(obj, 'filled_slots'):
             return getattr(obj, 'filled_slots')
-        return len([c for c in obj.contracts.all() if c.status in ['Active', 'Signed']])
+        return obj.filled_slot_count()
 
     def get_total_slots(self, obj):
         # qty-display-patch (reverted to pre-decrement):
@@ -240,6 +249,39 @@ class JobOrderPositionSerializer(serializers.ModelSerializer):
                 name = getattr(user, "email", None) or f"user#{user.id}"
             rows.append(name)
         return rows
+
+    def _apply_status(self, instance, status):
+        """Write the status onto the PARENT Job Order.
+
+        The status lives on the order; every position row of that order
+        shows it. The Job Vacancies table PATCHes it on the position, so
+        the write has to land on the order.
+        """
+        if not status:
+            return
+        job_order = instance.job_order
+        if job_order is None:
+            return
+        job_order.status = status
+        job_order.save(update_fields=['status', 'updated_at'])
+
+    def create(self, validated_data):
+        status = validated_data.pop('status', None)
+        instance = super().create(validated_data)
+        self._apply_status(instance, status)
+        return instance
+
+    def update(self, instance, validated_data):
+        status = validated_data.pop('status', None)
+        instance = super().update(instance, validated_data)
+        self._apply_status(instance, status)
+        return instance
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        job_order = instance.job_order
+        rep['status'] = job_order.status if job_order else None
+        return rep
 
     def to_internal_value(self, data):
         """
