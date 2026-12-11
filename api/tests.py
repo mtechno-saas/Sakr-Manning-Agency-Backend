@@ -7390,6 +7390,149 @@ class ContractFilterStatusChoicesTests(APITestCase):
             self.assertIn(c.id, ids)
 
 
+class ContractExpiredStatusTests(APITestCase):
+    """A contract can be set to "Expired" -- the value the UI sends.
+
+    The Documents table offers a status dropdown with
+    Draft / Pending Signature / Signed / Active / Expired / Cancelled
+    and PATCHes the chosen value.  The backend's CONTRACT_STATUS had no
+    'Expired', so the write was refused:
+
+        {"status": ["\\"Expired\\" is not a valid choice."]}
+
+    The same value is also a filter option in the UI, so
+    GET /api/contracts/?status=Expired was a 400 as well.
+
+    'Expired' is NOT an active status: the on-board logic counts
+    Active/Signed contracts, so an expired contract takes the seafarer
+    off board, and the daily "passed the sign-off date" sweep (which
+    rewrites Active/Signed/Pending Signature/Pending to Draft) leaves
+    an Expired contract alone.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from datetime import date, timedelta
+        from api.models import Users, Contract, Rank
+        from companies.models import Company
+        from ships.models import Ship
+
+        cls.admin = Users.objects.create_user(
+            email="admin-expired-contract@example.com",
+            password="adminpass",
+            first_name="Exp",
+        )
+        cls.admin.role = "Admin"
+        cls.admin.is_staff = True
+        cls.admin.save()
+
+        cls.user = Users.objects.create_user(
+            email="seafarer-expired-contract@example.com",
+            password="x",
+            first_name="Ahmed",
+        )
+        cls.company = Company.objects.create(company_name="Test Co")
+        cls.ship = Ship.objects.create(
+            ship_name="MV Expiry Test",
+            imo_number="5555555",
+            company=cls.company,
+        )
+        cls.rank = Rank.objects.create(code="MAS-1", name="Master")
+        cls.contract = Contract.objects.create(
+            user=cls.user,
+            ship=cls.ship,
+            company=cls.company,
+            rank=cls.rank,
+            sign_on_date=date.today() - timedelta(days=60),
+            sign_off_date=date.today() + timedelta(days=60),
+            status="Active",
+        )
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        refresh = RefreshToken.for_user(self.admin)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}"
+        )
+
+    def test_the_status_choices_contain_expired(self):
+        from api.models import Contract
+        self.assertIn("Expired", [c[0] for c in Contract.CONTRACT_STATUS])
+
+    def test_an_admin_can_set_the_contract_to_expired(self):
+        """The exact failure: PATCH {"status": "Expired"} was a 400."""
+        resp = self.client.patch(
+            f"/api/contracts/{self.contract.id}/",
+            {"status": "Expired"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, "Expired")
+
+    def test_the_contract_can_be_expired_before_the_sign_off_date(self):
+        """'Expired' is a manual status, not a date-driven one."""
+        from datetime import date
+        resp = self.client.patch(
+            f"/api/contracts/{self.contract.id}/",
+            {"status": "Expired"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, "Expired")
+        self.assertGreater(self.contract.sign_off_date, date.today())
+
+    def test_an_expired_contract_takes_the_seafarer_off_board(self):
+        """Only Active/Signed count as on board -- Expired does not."""
+        from api.models import User_Status
+        self.assertEqual(
+            self.user.get_effective_status(), User_Status.ON_BOARD,
+        )
+        resp = self.client.patch(
+            f"/api/contracts/{self.contract.id}/",
+            {"status": "Expired"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, "Expired")
+        self.assertNotEqual(
+            self.user.get_effective_status(), User_Status.ON_BOARD,
+        )
+
+    def test_the_status_filter_accepts_expired(self):
+        """GET /api/contracts/?status=Expired -- the UI filter option."""
+        self.client.patch(
+            f"/api/contracts/{self.contract.id}/",
+            {"status": "Expired"},
+            format="json",
+        )
+        resp = self.client.get("/api/contracts/?status=Expired")
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        body = resp.json()
+        results = body if isinstance(body, list) else body.get("results", [])
+        ids = [r["id"] for r in results]
+        self.assertIn(self.contract.id, ids)
+
+    def test_an_expired_contract_is_not_rewritten_to_draft(self):
+        """The daily sweep only touches Active/Signed/Pending*/Pending."""
+        from datetime import date, timedelta
+        old = Contract.objects.create(
+            user=self.user,
+            ship=self.ship,
+            company=self.company,
+            rank=self.rank,
+            sign_on_date=date.today() - timedelta(days=200),
+            sign_off_date=date.today() - timedelta(days=10),
+            status="Expired",
+        )
+        resp = self.client.get("/api/contracts/")
+        self.assertEqual(resp.status_code, 200, resp.content[:200])
+        old.refresh_from_db()
+        self.assertEqual(old.status, "Expired")
+
+
 class CVSubmissionPositionFilterTests(APITestCase):
     """
     Regression: GET /api/cv-submissions/?position=35&position=38 must

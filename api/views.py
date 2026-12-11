@@ -2319,6 +2319,7 @@ class ContractViewSet(viewsets.ModelViewSet):
         return Response({
             'active': contracts.filter(status='Active').count(),
             'completed': contracts.filter(status='Completed').count(),
+            'expired': contracts.filter(status='Expired').count(),
             'pending': contracts.filter(status='Pending').count(),
             'signed': contracts.filter(status='Signed').count(),
             'pending_signature': contracts.filter(status='Pending Signature').count(),

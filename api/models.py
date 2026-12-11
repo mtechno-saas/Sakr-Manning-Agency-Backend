@@ -1076,6 +1076,7 @@ class Contract(models.Model):
     CONTRACT_STATUS = [
         ('Active', 'Active'),
         ('Completed', 'Completed'),
+        ('Expired', 'Expired'),
         ('Pending', 'Pending'),
         ('Signed', 'Signed'),
         ('Pending Signature', 'Pending Signature'),
