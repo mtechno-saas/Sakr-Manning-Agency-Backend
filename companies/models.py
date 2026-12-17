@@ -128,14 +128,21 @@ class JobOrder(models.Model):
         positions = list(self.positions.all())
         if not positions:
             return False
+        # Positions with quantity <= 0 are SKIPPED (legacy / imported rows:
+        # "no slots requested"). If EVERY position is skipped, nothing was
+        # requested at all -> the order is not filled, it is empty. Without
+        # the counter below the loop would fall through and report "filled",
+        # which promoted an order that had no open slot to "Full Filled".
+        considered = 0
         for pos in positions:
             # Legacy / data-quality edge case: quantity <= 0 means
             # "no slots requested" -> skip, don't block the order.
             if not pos.quantity or pos.quantity <= 0:
                 continue
+            considered += 1
             if pos.filled_slot_count() < pos.quantity:
                 return False
-        return True
+        return considered > 0
 
     def refresh_status_from_fill(self):
         """
