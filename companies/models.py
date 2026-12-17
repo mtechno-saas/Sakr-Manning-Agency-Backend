@@ -184,6 +184,13 @@ class JobOrderPosition(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        # The list endpoint is paginated (PageSizePagination, 50 rows/page
+        # by default). Without a deterministic order the page boundaries
+        # can drift - a row may show up on two pages or on none.
+        # `id` keeps the current insertion order and makes it stable.
+        ordering = ["id"]
+
     def __str__(self):
         return f"{self.rank} ({self.quantity}) for {self.job_order.reference_number}"
 

@@ -176,6 +176,26 @@ class CompanySerializer(serializers.ModelSerializer):
 
 
 class JobOrderPositionSerializer(serializers.ModelSerializer):
+    #: The fields an ANONYMOUS visitor may see. This endpoint is public
+    #: (PublicJobOrderPermission allows every GET), and the full row
+    #: carries the agency's commercial terms (salary band, contract
+    #: duration, remarks) and the names of the seafarers already assigned
+    #: to the slot. Those are for the staff tables, not for the landing
+    #: page, so the public representation is an explicit ALLOWLIST - a
+    #: field added to the model later is private by default.
+    PUBLIC_POSITION_FIELDS = {
+        "id",
+        "rank",
+        "rank_name",
+        "ship_name",
+        "company_name",
+        "status",
+        "quantity",
+        "total_slots",
+        "filled_slots",
+        "remaining_slots",
+    }
+
     rank_name = serializers.CharField(source='rank.name', read_only=True)
     # The status belongs to the PARENT Job Order, not to the position.
     # It is READ (it is shown on every position row of the same order),
@@ -281,7 +301,32 @@ class JobOrderPositionSerializer(serializers.ModelSerializer):
         rep = super().to_representation(instance)
         job_order = instance.job_order
         rep['status'] = job_order.status if job_order else None
-        return rep
+        return self._for_audience(rep)
+
+    def _for_audience(self, rep):
+        """
+        Trim the representation for an ANONYMOUS caller.
+
+        `/api/companies/job-positions/` is public (PublicJobOrderPermission
+        allows every GET), so without this the landing page - and anyone
+        else who drops the query string - could read the agency's commercial
+        terms (salary band, currency, contract duration, remarks) and the
+        names of the seafarers already assigned to the slot.
+
+        Staff (any authenticated user, whatever the role) keep the full
+        row: the admin Job Vacancies table renders salary and Assigned To.
+        """
+        request = self.context.get("request")
+        if request is None:
+            return rep
+        user = getattr(request, "user", None)
+        if user is not None and getattr(user, "is_authenticated", False):
+            return rep
+        return {
+            key: value
+            for key, value in rep.items()
+            if key in self.PUBLIC_POSITION_FIELDS
+        }
 
     def to_internal_value(self, data):
         """

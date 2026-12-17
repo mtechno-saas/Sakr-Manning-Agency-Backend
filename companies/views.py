@@ -7,6 +7,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
+from api.pagination import PageSizePagination
 from .models import Company, JobOrder, JobOrderPosition
 from .serializers import CompanySerializer, JobOrderSerializer, JobOrderPositionSerializer
 from .filters import CompanyFilter, JobOrderPositionFilter
@@ -368,6 +369,11 @@ class JobOrderPositionViewSet(viewsets.ModelViewSet):
     serializer_class = JobOrderPositionSerializer
     filterset_class = JobOrderPositionFilter
     permission_classes = [PublicJobOrderPermission]
+    # Honour `?page_size=`: the plain PageNumberPagination silently ignored
+    # it (every list came back with 50 rows), so the admin table made 4
+    # requests for 168 vacancies and the public landing page could not ask
+    # for a smaller page. The admin table asks for 100, the landing page 20.
+    pagination_class = PageSizePagination
 
     def get_serializer(self, *args, **kwargs):
         # If the incoming data is a list, set many=True so DRF

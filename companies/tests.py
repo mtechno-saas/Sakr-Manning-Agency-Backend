@@ -1534,4 +1534,162 @@ class JobOrderCompatShimTests(TestCase):
         self.assertIn("JO-LIST-A", canonical_refs)
         self.assertIn("JO-LIST-B", canonical_refs)
 
+class JobPositionNewFiltersTests(TestCase):
+    """
+    /api/companies/job-positions/ serves two audiences:
 
+      - the admin Job Vacancies table (authenticated staff): the full row,
+        filters by rank / status / company, its own page size;
+      - the public QuickApply landing page (anonymous): a slim row.
+
+    These tests cover the four changes that split the two apart:
+      1. `ship` - the vessel lives on the PARENT job order,
+      2. `search` - free text over the rank, the vessel and the principal,
+      3. `has_slots` - the parent's status says nothing about the
+         position's OWN slots (an Open order can hold a filled position),
+      4. `?page_size=` is honoured, and the anonymous representation no
+         longer carries the agency's commercial terms or the names of the
+         seafarers already assigned to the slot.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.company_a = _make_company(name="Alpha Shipping")
+        cls.company_b = _make_company(name="Beta Marine")
+        cls.ship_a = _make_ship(name="MV Northern Star", imo="1111111", company=cls.company_a)
+        cls.ship_b = _make_ship(name="MV Southern Cross", imo="2222222", company=cls.company_b)
+        cls.rank_master = _make_rank(code="MAS-1", name="Master")
+        cls.rank_steward = _make_rank(code="MAS-2", name="Steward")
+        cls.rank_cook = _make_rank(code="MAS-3", name="Cook")
+
+        cls.jo_a = _make_job_order(cls.company_a, cls.ship_a, reference="JO-NF-A", status="Open")
+        cls.pos_a = _make_position(cls.jo_a, cls.rank_master, quantity=2)
+
+        # Two positions under one OPEN order:
+        #   pos_b  - its only slot is taken by an Active contract
+        #   pos_b2 - its slot is still free
+        # The order therefore stays "Open" (the signal only promotes an
+        # order when EVERY position is full), which is exactly the case
+        # `status` cannot express and `has_slots` has to.
+        cls.jo_b = _make_job_order(cls.company_b, cls.ship_b, reference="JO-NF-B", status="Open")
+        cls.pos_b = _make_position(cls.jo_b, cls.rank_steward, quantity=1)
+        cls.pos_b2 = _make_position(cls.jo_b, cls.rank_cook, quantity=1)
+
+        cls.user = _make_user("newfilters@example.com", "Filter", "Tester")
+        # One Active contract fills the only slot of pos_b.
+        cls.contract = _make_contract(
+            cls.user, cls.ship_b, cls.company_b, cls.rank_steward, cls.pos_b, status="Active"
+        )
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def _results(self, query=""):
+        resp = self.client.get(f"/api/companies/job-positions/?{query}")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        return body if isinstance(body, list) else body.get("results", [])
+
+    def _ids(self, query=""):
+        return [r["id"] for r in self._results(query)]
+
+    # ---- ship ---------------------------------------------------------
+
+    def test_ship_filter_by_id(self):
+        ids = self._ids(f"ship={self.ship_a.id}")
+        self.assertIn(self.pos_a.id, ids)
+        self.assertNotIn(self.pos_b.id, ids)
+
+    def test_ship_filter_by_name(self):
+        ids = self._ids("ship=Northern")
+        self.assertIn(self.pos_a.id, ids)
+        self.assertNotIn(self.pos_b.id, ids)
+
+    # ---- search -------------------------------------------------------
+
+    def test_search_matches_the_rank_name(self):
+        ids = self._ids("search=Steward")
+        self.assertIn(self.pos_b.id, ids)
+        self.assertNotIn(self.pos_a.id, ids)
+
+    def test_search_matches_the_rank_code(self):
+        ids = self._ids("search=MAS-1")
+        self.assertIn(self.pos_a.id, ids)
+        self.assertNotIn(self.pos_b.id, ids)
+
+    def test_search_matches_the_vessel_and_the_principal(self):
+        self.assertIn(self.pos_a.id, self._ids("search=Northern"))
+        self.assertIn(self.pos_a.id, self._ids("search=Alpha"))
+        self.assertIn(self.pos_b.id, self._ids("search=Beta"))
+
+    # ---- has_slots ----------------------------------------------------
+
+    def test_has_slots_keeps_the_positions_that_still_have_free_slots(self):
+        ids = self._ids("has_slots=1")
+        self.assertIn(self.pos_a.id, ids)       # quantity 2, nothing signed
+        self.assertIn(self.pos_b2.id, ids)      # quantity 1, nothing signed
+        self.assertNotIn(self.pos_b.id, ids)    # quantity 1, one Active contract
+
+    def test_status_alone_still_lists_the_filled_position(self):
+        """
+        `status` filters the PARENT ORDER, so an Open order keeps listing a
+        position whose slots are all taken - which is what `has_slots` is for.
+        """
+        ids = self._ids("status=Open")
+        self.assertIn(self.pos_b.id, ids)
+        self.assertIn(self.pos_b2.id, ids)
+
+    def test_has_slots_keeps_a_deterministic_order(self):
+        """
+        The aggregate annotation behind `has_slots` turns the query into a
+        GROUP BY, and a default ordering does not survive that - the rows
+        would come back unordered and the paginated boundaries could drift.
+        """
+        ids = self._ids("has_slots=1")
+        self.assertEqual(ids, sorted(ids))
+
+    # ---- page_size ----------------------------------------------------
+
+    def test_page_size_is_honoured(self):
+        body = self.client.get("/api/companies/job-positions/?page_size=1").json()
+        self.assertEqual(len(body["results"]), 1)
+
+    # ---- public representation ----------------------------------------
+
+    def test_anonymous_get_is_allowed(self):
+        anon = APIClient()
+        resp = anon.get("/api/companies/job-positions/?status=Open")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_anonymous_row_hides_the_commercial_terms_and_the_crew_names(self):
+        anon = APIClient()
+        rows = anon.get("/api/companies/job-positions/?status=Open").json()["results"]
+        row = next(r for r in rows if r["id"] == self.pos_b.id)
+        for private in (
+            "salary_min",
+            "salary_max",
+            "currency",
+            "contract_duration_months",
+            "remarks",
+            "assigned_to",
+            "job_order",
+        ):
+            self.assertNotIn(private, row)
+        for public in (
+            "id",
+            "rank_name",
+            "ship_name",
+            "company_name",
+            "status",
+            "remaining_slots",
+            "total_slots",
+        ):
+            self.assertIn(public, row)
+
+    def test_staff_row_keeps_the_commercial_terms_and_the_crew_names(self):
+        rows = self._results("status=Open")
+        row = next(r for r in rows if r["id"] == self.pos_b.id)
+        self.assertEqual(str(row["salary_min"]), "5000.00")
+        self.assertEqual(row["contract_duration_months"], 6)
+        self.assertEqual(len(row["assigned_to"]), 1)
