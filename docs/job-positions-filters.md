@@ -31,19 +31,26 @@ curl -s "https://backend.sakrshipping.com/api/companies/job-positions/" | jq '.r
 anonymous caller down to an explicit **allowlist**:
 
 ```
-id, rank, rank_name, ship_name, company_name, status,
-quantity, total_slots, filled_slots, remaining_slots
+id, rank, rank_name, remaining_slots, status
 ```
 
-Everything else — `salary_min`, `salary_max`, `currency`, `contract_duration_months`,
-`remarks`, `assigned_to`, `job_order` — is only returned to an authenticated user. Any
-authenticated user keeps the full row (the admin table renders salary and Assigned To),
-so this is not a role split, only an "anonymous vs. signed in" one.
+The landing page only needs to know **which rank** is wanted, **how many slots are still
+open** and whether the order is open, so nothing else is published: not the commercial
+terms (`salary_min`, `salary_max`, `currency`, `contract_duration_months`, `remarks`),
+not the names of the seafarers already hired for the slot (`assigned_to`), not the
+internal order id (`job_order`), and not the internal context (`company_name`,
+`ship_name`, `filled_slots`, `total_slots`, `quantity`).
+
+Everything else is only returned to an authenticated user. Any authenticated user keeps
+the full row (the admin table renders salary, Principal, Vessel and Assigned To), so
+this is not a role split, only an "anonymous vs. signed in" one.
 
 An allowlist, not a denylist: a field added to the model later is private by default.
 
 > If the agency wants the salary band published on the landing page, add `salary_min`,
 > `salary_max` and `currency` to `JobOrderPositionSerializer.PUBLIC_POSITION_FIELDS`.
+> If it wants the principal and the vessel advertised, add `company_name` and
+> `ship_name`.
 
 ## 2. `?page_size=` is honoured
 
@@ -146,5 +153,6 @@ Public landing page
 `companies/tests.py` → `JobPositionNewFiltersTests` (11 tests): the `ship` filter by id
 and name, `search` over rank name / rank code / vessel / principal, `has_slots` keeping
 and dropping the right positions, `status` alone still listing a filled position,
-`?page_size=1` honoured, the anonymous row hiding the commercial terms and the crew
-names, and the staff row keeping them.
+`?page_size=1` honoured, the anonymous row hiding the commercial terms, the crew names
+and the internal context (principal, vessel, slot breakdown), and the staff row keeping
+them.

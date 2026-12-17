@@ -1674,16 +1674,20 @@ class JobPositionNewFiltersTests(TestCase):
             "remarks",
             "assigned_to",
             "job_order",
+            # the landing page only needs the rank + the free slots:
+            "company_name",
+            "ship_name",
+            "filled_slots",
+            "total_slots",
+            "quantity",
         ):
             self.assertNotIn(private, row)
         for public in (
             "id",
+            "rank",
             "rank_name",
-            "ship_name",
-            "company_name",
-            "status",
             "remaining_slots",
-            "total_slots",
+            "status",
         ):
             self.assertIn(public, row)
 

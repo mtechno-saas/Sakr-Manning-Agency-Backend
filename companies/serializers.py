@@ -183,17 +183,17 @@ class JobOrderPositionSerializer(serializers.ModelSerializer):
     #: to the slot. Those are for the staff tables, not for the landing
     #: page, so the public representation is an explicit ALLOWLIST - a
     #: field added to the model later is private by default.
+    #:
+    #: The landing page (QuickApply) only needs to know WHICH rank is
+    #: wanted, HOW many slots are still open and whether the order is
+    #: open, so the principal, the vessel, the slot breakdown
+    #: (filled/total/quantity) are not published either.
     PUBLIC_POSITION_FIELDS = {
         "id",
         "rank",
         "rank_name",
-        "ship_name",
-        "company_name",
-        "status",
-        "quantity",
-        "total_slots",
-        "filled_slots",
         "remaining_slots",
+        "status",
     }
 
     rank_name = serializers.CharField(source='rank.name', read_only=True)
